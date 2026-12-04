@@ -15,7 +15,6 @@ import ChoiceCards from '@/components/ChoiceCards.vue'
 import FormField from '@/components/FormField.vue'
 import HintText from '@/components/HintText.vue'
 import ListSkeleton from '@/components/ListSkeleton.vue'
-import PageHeader from '@/components/PageHeader.vue'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -42,6 +41,7 @@ const form = reactive<{
   admin_url: '',
 })
 
+// 分别保留已保存的网络设置与管理界面地址，两张表单独立提交、互不覆盖未保存草稿。
 const savedNetwork = reactive<{
   mode: NetworkMode
   mirror_prefix: string
@@ -51,6 +51,7 @@ const savedNetwork = reactive<{
   mirror_prefix: 'https://ghfast.top',
   proxy_url: '',
 })
+const savedAdminUrl = ref('')
 
 const modeOptions = [
   {
@@ -122,6 +123,7 @@ async function loadSettings() {
       mirror_prefix: form.mirror_prefix,
       proxy_url: form.proxy_url,
     })
+    savedAdminUrl.value = form.admin_url
     presets.value = data.presets || []
   } catch (e) {
     toast.error(errorText(e))
@@ -136,19 +138,18 @@ function pickPreset(url: string) {
 }
 
 async function saveSettings() {
-  if (!formCheck.ok() || !adminCheck.ok()) return
+  if (!formCheck.ok()) return
   saving.value = true
   try {
     const { data } = await api.put<NetworkSettings>('/settings/network', {
       mode: form.mode,
       mirror_prefix: form.mirror_prefix.trim(),
       proxy_url: form.proxy_url.trim(),
-      admin_url: form.admin_url.trim(),
+      admin_url: savedAdminUrl.value,
     })
     form.mode = data.mode
     form.mirror_prefix = data.mirror_prefix || form.mirror_prefix
     form.proxy_url = data.proxy_url || ''
-    form.admin_url = data.admin_url || ''
     Object.assign(savedNetwork, {
       mode: form.mode,
       mirror_prefix: form.mirror_prefix,
@@ -174,6 +175,7 @@ async function saveAdminUrl() {
       admin_url: form.admin_url.trim(),
     })
     form.admin_url = data.admin_url || ''
+    savedAdminUrl.value = form.admin_url
     toast.success('已保存')
   } catch (e) {
     toast.error(errorText(e))
@@ -206,16 +208,40 @@ onMounted(() => {
 </script>
 
 <template>
-  <PageHeader />
-
   <div class="grid gap-4">
-    <HintText>
-      仅作用于访问 GitHub 域名（github.com、raw.githubusercontent.com、objects.githubusercontent.com
-      等），其他地址保持直连。
-    </HintText>
-
     <ListSkeleton v-if="loading" :rows="3" />
     <template v-else>
+      <Card class="max-w-2xl">
+        <CardHeader>
+          <CardTitle>管理界面地址</CardTitle>
+          <CardDescription>用于为事件通知生成可点击的管理界面跳转链接。</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form class="grid gap-5" @submit.prevent="saveAdminUrl">
+            <FormField
+              label="管理界面地址"
+              for="net-admin-url"
+              optional
+              hint="配置后，推送失败、待审核等通知将附带管理界面直达链接；留空时不附带"
+              :error="adminCheck.errors.admin_url"
+            >
+              <Input
+                id="net-admin-url"
+                v-model="form.admin_url"
+                type="url"
+                class="font-mono"
+                placeholder="https://ferry.example.com"
+              />
+            </FormField>
+            <div class="flex flex-wrap items-center gap-2">
+              <Button type="submit" :disabled="savingAdmin">
+                {{ savingAdmin ? '正在保存…' : '保存地址' }}
+              </Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
+
       <Card class="max-w-2xl">
         <CardHeader>
           <CardTitle>GitHub 连接方式</CardTitle>
@@ -223,7 +249,13 @@ onMounted(() => {
             >用于检查版本更新、拉取来源仓库索引与 GitHub 在线来源链接。</CardDescription
           >
         </CardHeader>
-        <CardContent>
+        <CardContent class="grid gap-4">
+          <HintText>
+            仅作用于访问 GitHub
+            域名（github.com、raw.githubusercontent.com、objects.githubusercontent.com
+            等），其他地址保持直连。
+          </HintText>
+
           <form class="grid gap-5" @submit.prevent="saveSettings">
             <FormField label="连接模式">
               <ChoiceCards
@@ -324,37 +356,6 @@ onMounted(() => {
               <Button type="button" variant="outline" :disabled="testing" @click="testConnection">
                 <FlaskConicalIcon />
                 {{ testing ? '正在测试…' : '测试连接' }}
-              </Button>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
-
-      <Card class="max-w-2xl">
-        <CardHeader>
-          <CardTitle>管理界面地址</CardTitle>
-          <CardDescription>用于为事件通知生成可点击的管理界面跳转链接。</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form class="grid gap-5" @submit.prevent="saveAdminUrl">
-            <FormField
-              label="管理界面地址"
-              for="net-admin-url"
-              optional
-              hint="配置后，推送失败、待审核等通知将附带管理界面直达链接；留空时不附带"
-              :error="adminCheck.errors.admin_url"
-            >
-              <Input
-                id="net-admin-url"
-                v-model="form.admin_url"
-                type="url"
-                class="font-mono"
-                placeholder="https://ferry.example.com"
-              />
-            </FormField>
-            <div class="flex flex-wrap items-center gap-2">
-              <Button type="submit" :disabled="savingAdmin">
-                {{ savingAdmin ? '正在保存…' : '保存地址' }}
               </Button>
             </div>
           </form>

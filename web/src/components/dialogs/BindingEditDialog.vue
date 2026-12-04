@@ -158,6 +158,18 @@ watch(
   { immediate: true },
 )
 
+// 父组件异步加载来源或目的地列表时，若新建弹窗已打开且尚未选中默认项，自动回填首项。
+watch(sourceList, (list) => {
+  if (!props.open || form.id || form.source_id || !list.length) return
+  form.source_id = props.presetSourceId || list[0]?.id || 0
+  if (form.source_id) void loadOutputs(form.source_id)
+})
+
+watch(destList, (list) => {
+  if (!props.open || form.id || form.destination_id || !list.length) return
+  form.destination_id = props.presetDestinationId || list[0]?.id || 0
+})
+
 // 切换来源后输出变量会变化，重命名映射随之清空；change 事件早于 v-model 更新，等待一拍后读取新值。
 async function pickSource() {
   await nextTick()

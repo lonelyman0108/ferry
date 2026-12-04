@@ -325,7 +325,7 @@ async function removeRepo(repo: Repo) {
             >
               <p class="text-destructive break-words">{{ repo.last_error }}</p>
               <Button as-child variant="outline" size="xs">
-                <RouterLink to="/settings/network">配置 GitHub 网络</RouterLink>
+                <RouterLink to="/settings#network">配置 GitHub 网络</RouterLink>
               </Button>
             </div>
           </div>

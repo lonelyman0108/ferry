@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { GlobeIcon, PlusIcon } from '@lucide/vue'
-import { onMounted, reactive, ref } from 'vue'
+import { GlobeIcon, NetworkIcon, PlusIcon } from '@lucide/vue'
+import { nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { api, errorText } from '@/api'
 import EmptyState from '@/components/EmptyState.vue'
-import FormField from '@/components/FormField.vue'
 import FormDialog from '@/components/FormDialog.vue'
+import FormField from '@/components/FormField.vue'
 import HintText from '@/components/HintText.vue'
 import IconTile from '@/components/IconTile.vue'
 import ListRow from '@/components/ListRow.vue'
@@ -19,6 +20,9 @@ import { Input } from '@/components/ui/input'
 import { useFormCheck } from '@/lib/form'
 import type { Endpoint, Subscription } from '@/types'
 
+import NetworkSection from './settings/NetworkSection.vue'
+
+const route = useRoute()
 const busy = ref(false)
 
 // ---- 访问地址 ----
@@ -81,13 +85,24 @@ async function removeEndpoint(e: Endpoint) {
   }
 }
 
+function scrollToHash() {
+  if (route.hash === '#network') {
+    void nextTick(() => {
+      document.getElementById('network')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }
+}
+
 onMounted(async () => {
   try {
     await loadEndpoints()
   } catch (e) {
     toast.error(errorText(e))
   }
+  scrollToHash()
 })
+
+watch(() => route.hash, scrollToHash)
 </script>
 
 <template>
@@ -98,41 +113,62 @@ onMounted(async () => {
     </template>
   </PageHeader>
 
-  <div class="grid gap-3">
-    <HintText>可配置多个访问地址，如局域网地址与公网地址。</HintText>
-    <ListSkeleton v-if="!endpoints" :rows="2" />
-    <EmptyState
-      v-else-if="!endpoints.length"
-      :icon="GlobeIcon"
-      title="暂无访问地址"
-      description="设备通过访问地址拉取读取规则、回传登录态，新建订阅前需至少添加一个访问地址。"
-    >
-      <Button @click="editEndpoint()"><PlusIcon /> 新建访问地址</Button>
-    </EmptyState>
-    <template v-else>
-      <ListRow v-for="e in endpoints" :key="e.id">
-        <template #icon><IconTile :icon="GlobeIcon" /></template>
-        <template #title>{{ e.name }}</template>
-        <template #badges>
-          <StatusBadge tone="neutral">{{
-            usage(e) ? `${usage(e)} 个订阅使用中` : '未被订阅使用'
-          }}</StatusBadge>
-        </template>
-        <template #description>
-          <span class="font-mono break-all">{{ e.base_url }}</span>
-          <span v-if="e.note">{{ e.note }}</span>
-        </template>
-        <template #actions>
-          <RowActions
-            :name="e.name"
-            delete-title="删除访问地址？"
-            :delete-blocked="usage(e) ? '被订阅使用的访问地址无法删除' : ''"
-            @edit="editEndpoint(e)"
-            @remove="removeEndpoint(e)"
-          />
-        </template>
-      </ListRow>
-    </template>
+  <div class="grid gap-8">
+    <!-- 访问地址 -->
+    <section id="endpoints" class="grid scroll-mt-20 gap-3">
+      <h2 class="flex items-center gap-2 text-base font-semibold">
+        <GlobeIcon class="text-muted-foreground size-4" />
+        访问地址
+        <span
+          v-if="endpoints"
+          class="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs font-medium tabular-nums"
+          >{{ endpoints.length }}</span
+        >
+      </h2>
+      <HintText>可配置多个访问地址，如局域网地址与公网地址。</HintText>
+      <ListSkeleton v-if="!endpoints" :rows="2" />
+      <EmptyState
+        v-else-if="!endpoints.length"
+        :icon="GlobeIcon"
+        title="暂无访问地址"
+        description="设备通过访问地址拉取读取规则、回传登录态，新建订阅前需至少添加一个访问地址。"
+      >
+        <Button @click="editEndpoint()"><PlusIcon /> 新建访问地址</Button>
+      </EmptyState>
+      <div v-else class="grid gap-3">
+        <ListRow v-for="e in endpoints" :key="e.id">
+          <template #icon><IconTile :icon="GlobeIcon" /></template>
+          <template #title>{{ e.name }}</template>
+          <template #badges>
+            <StatusBadge tone="neutral">{{
+              usage(e) ? `${usage(e)} 个订阅使用中` : '未被订阅使用'
+            }}</StatusBadge>
+          </template>
+          <template #description>
+            <span class="font-mono break-all">{{ e.base_url }}</span>
+            <span v-if="e.note">{{ e.note }}</span>
+          </template>
+          <template #actions>
+            <RowActions
+              :name="e.name"
+              delete-title="删除访问地址？"
+              :delete-blocked="usage(e) ? '被订阅使用的访问地址无法删除' : ''"
+              @edit="editEndpoint(e)"
+              @remove="removeEndpoint(e)"
+            />
+          </template>
+        </ListRow>
+      </div>
+    </section>
+
+    <!-- 管理界面地址与 GitHub 网络 -->
+    <section id="network" class="grid scroll-mt-20 gap-3 border-t pt-8">
+      <h2 class="flex items-center gap-2 text-base font-semibold">
+        <NetworkIcon class="text-muted-foreground size-4" />
+        管理界面地址与 GitHub 网络
+      </h2>
+      <NetworkSection />
+    </section>
   </div>
 
   <FormDialog

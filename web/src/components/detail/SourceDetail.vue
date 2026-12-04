@@ -8,11 +8,13 @@ import {
   GitCompareArrowsIcon,
   HistoryIcon,
   LoaderCircleIcon,
+  MoreHorizontalIcon,
   PencilIcon,
   PlayIcon,
   PlusIcon,
   RadarIcon,
   RefreshCwIcon,
+  Share2Icon,
   Trash2Icon,
   TriangleAlertIcon,
   XIcon,
@@ -33,6 +35,12 @@ import { bindingBadges, deviceBadges, destStates, expiryTone } from '@/component
 import SourceAvatar from '@/components/SourceAvatar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { copyText, expiryState, fmtAgo, fmtTime, fmtUntil, secondaryKey } from '@/format'
@@ -61,8 +69,12 @@ import {
 import IdentityDialog from '@/views/IdentityDialog.vue'
 import SourceDiffDialog from '@/views/sources/SourceDiffDialog.vue'
 import SourceEditor from '@/views/sources/SourceEditor.vue'
+import SourceExportDialog from '@/views/sources/SourceExportDialog.vue'
 import SourceSetup from '@/views/sources/SourceSetup.vue'
 import SubscriptionInstallDialog from '@/views/SubscriptionInstallDialog.vue'
+
+import DetailSection from './DetailSection.vue'
+import SummaryCells from './SummaryCells.vue'
 
 // 来源详情：从设备订阅到目的地的完整链路。左栏展示身份、字段值与推送规则，右栏展示覆盖订阅、收集中的回传与最近记录。
 // 地址带 ?edit=<分区> 打开读取规则编辑器，带 ?identity=<ID> 打开历史版本与审核弹窗，带 ?setup=1 展开内联接入清单。
@@ -133,37 +145,9 @@ async function load(quiet = false) {
   }
 }
 
-watch(
-  () => props.id,
-  () => {
-    lane.value = null
-    notFound.value = false
-    loadError.value = ''
-    loading.value = true
-    setupPinned.value = false
-    setupInitialized = false
-    setupOpen.value = setupQuery.value
-    cancelEditNote()
-    for (const k of Object.keys(shownIds)) delete shownIds[Number(k)]
-    void load()
-  },
-  { immediate: true },
-)
-
 watch(setupQuery, (on) => {
   if (on) setupOpen.value = true
 })
-
-// 兼容旧的 ?edit=setup 地址，转为展开内联接入清单。
-watch(
-  () => route.query.edit,
-  (v) => {
-    if (v === 'setup') {
-      void setQuery({ edit: undefined, setup: '1' })
-    }
-  },
-  { immediate: true },
-)
 
 // 订阅实时事件流：收到与当前来源或覆盖订阅相关的事件，以及仓库更新通知时防抖刷新。
 let sseTimer: ReturnType<typeof setTimeout> | undefined
@@ -333,6 +317,34 @@ function cancelEditNote() {
   editingNoteText.value = ''
 }
 
+watch(
+  () => props.id,
+  () => {
+    lane.value = null
+    notFound.value = false
+    loadError.value = ''
+    loading.value = true
+    setupPinned.value = false
+    setupInitialized = false
+    setupOpen.value = setupQuery.value
+    cancelEditNote()
+    for (const k of Object.keys(shownIds)) delete shownIds[Number(k)]
+    void load()
+  },
+  { immediate: true },
+)
+
+// 兼容旧的 ?edit=setup 地址，转为展开内联接入清单。
+watch(
+  () => route.query.edit,
+  (v) => {
+    if (v === 'setup') {
+      void setQuery({ edit: undefined, setup: '1' })
+    }
+  },
+  { immediate: true },
+)
+
 async function saveNote(a: LaneIdentity) {
   const note = editingNoteText.value.trim()
   if (note === (a.note ?? '')) {
@@ -471,9 +483,10 @@ function pushState(p: IdentityPush) {
   return pushStates[st]
 }
 
-// ---- 订阅安装引导与仓库差异对比就地弹窗 ----
+// ---- 订阅安装引导、仓库差异对比与导出分享就地弹窗 ----
 const installSub = ref<Subscription | null>(null)
 const installSources = ref<SourceSummary[]>([])
+const exportOpen = ref(false)
 const diffState = ref<{ open: boolean; repo: Repo | null; item: RepoItem | null }>({
   open: false,
   repo: null,
@@ -637,7 +650,19 @@ function fieldExpiryText(v?: string | null) {
         <Button variant="outline" size="sm" @click="toggleSetupCard"
           ><component :is="icons.checklist" /> 接入清单</Button
         >
-        <Button size="sm" @click="setQuery({ edit: 'basic' })"><PencilIcon /> 编辑读取规则</Button>
+        <Button size="sm" @click="setQuery({ edit: 'rules' })"><PencilIcon /> 编辑读取规则</Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger as-child>
+            <Button variant="outline" size="icon-sm" aria-label="更多操作" title="更多">
+              <MoreHorizontalIcon />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem @select="exportOpen = true">
+              <Share2Icon /> 导出与分享
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
     </header>
 
@@ -1061,5 +1086,11 @@ function fieldExpiryText(v?: string | null) {
     :item="diffState.item"
     @close="diffState = { open: false, repo: null, item: null }"
     @updated="refresh"
+  />
+  <SourceExportDialog
+    v-if="src"
+    :open="exportOpen"
+    :source-id="src.id"
+    @close="exportOpen = false"
   />
 </template>

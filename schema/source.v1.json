@@ -91,9 +91,6 @@
           "minimum": 0,
           "maximum": 86400
         },
-        "debug": {
-          "type": "boolean"
-        },
         "review": {
           "type": "string",
           "enum": ["auto", "manual"]

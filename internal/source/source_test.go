@@ -576,19 +576,18 @@ func TestDeleteRemovesSourceKeyFromSubscriptionsAndUpdatePrunesBindingRename(t *
 	db := openDB(t).DB
 
 	d := ninebot(t)
-	d.Debug = true
 	d.ProbeIntervalHours = 6
 	src, err := Create(ctx, db, d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Debug 不再持久化，ProbeIntervalHours 正常持久化，LoadByKey 可正常读取。
+	// ProbeIntervalHours 正常持久化，LoadByKey 可正常读取。
 	loaded, err := LoadByKey(ctx, db, src.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.ProbeIntervalHours != 6 || FromModel(loaded).Debug || FromModel(loaded).ProbeIntervalHours != 6 {
-		t.Errorf("ProbeIntervalHours 或 Debug 映射不对：model=%+v doc=%+v", loaded, FromModel(loaded))
+	if loaded.ProbeIntervalHours != 6 || FromModel(loaded).ProbeIntervalHours != 6 {
+		t.Errorf("ProbeIntervalHours 映射不对：model=%+v doc=%+v", loaded, FromModel(loaded))
 	}
 	if rules, _ := BuildScriptRules([]Doc{d}); len(rules.Sources) != 1 {
 		t.Fatalf("BuildScriptRules = %+v", rules)

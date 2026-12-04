@@ -283,14 +283,6 @@ const sections = computed(() => {
       after: remote.review || 'auto',
     })
   }
-  if (!!local.debug !== !!remote.debug) {
-    basicDiffs.push({
-      kind: 'changed',
-      title: '调试模式',
-      before: local.debug ? '开启' : '关闭',
-      after: remote.debug ? '开启' : '关闭',
-    })
-  }
 
   return [
     { title: '匹配规则', rows: matcherDiffs },

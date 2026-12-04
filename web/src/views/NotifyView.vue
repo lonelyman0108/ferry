@@ -7,30 +7,29 @@ import {
   PlusIcon,
   SendHorizontalIcon,
 } from '@lucide/vue'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { api, errorText } from '@/api'
 import ChoiceCards from '@/components/ChoiceCards.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import EntityIcon from '@/components/EntityIcon.vue'
+import FormDialog from '@/components/FormDialog.vue'
 import FormField from '@/components/FormField.vue'
 import FormSection from '@/components/FormSection.vue'
-import FormDialog from '@/components/FormDialog.vue'
 import HintText from '@/components/HintText.vue'
-import EntityIcon from '@/components/EntityIcon.vue'
 import IconTile from '@/components/IconTile.vue'
 import ListRow from '@/components/ListRow.vue'
 import ListSkeleton from '@/components/ListSkeleton.vue'
-import ToggleChips from '@/components/ToggleChips.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import RowActions from '@/components/RowActions.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
+import ToggleChips from '@/components/ToggleChips.vue'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { urlProblem, useFormCheck } from '@/lib/form'
 import { channelMark, icons } from '@/lib/icons'
 import { cn } from '@/lib/utils'
@@ -43,19 +42,13 @@ import {
   type SourceSummary,
 } from '@/types'
 
+const route = useRoute()
+
 const loaded = ref(false)
 const channels = ref<Channel[]>([])
 const rules = ref<NotifyRule[]>([])
 const sources = ref<SourceSummary[]>([])
 const busy = ref(false)
-// 当前标签页放在地址里（?tab=rules），刷新、分享链接时保留；总览的“下一步”也靠它直接打开通知规则。
-const route = useRoute()
-const router = useRouter()
-const tab = computed({
-  get: () => (route.query.tab === 'rules' ? 'rules' : 'channels'),
-  set: (v: string) =>
-    void router.replace({ query: { ...route.query, tab: v === 'rules' ? 'rules' : undefined } }),
-})
 
 const kindTone = { bark: 'amber', telegram: 'sky', webhook: 'sky' } as const
 const kindOptions = [
@@ -106,13 +99,21 @@ async function load() {
     loaded.value = true
   }
 }
-onMounted(load)
 
-// 通知规则要先有渠道：切到渠道标签页，打开新建表单。
-function startChannel() {
-  tab.value = 'channels'
-  newChannel()
+function scrollToRulesIfNeeded() {
+  if (route.query.tab === 'rules' || route.hash === '#rules') {
+    void nextTick(() => {
+      document.getElementById('rules')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }
 }
+
+onMounted(async () => {
+  await load()
+  scrollToRulesIfNeeded()
+})
+
+watch([() => route.query.tab, () => route.hash], scrollToRulesIfNeeded)
 
 function channelSummary(c: Channel) {
   if (c.kind === 'bark') return c.config.server || 'https://api.day.app'
@@ -311,7 +312,7 @@ async function testChannel(c: Channel) {
   testing.value = c.id
   try {
     const r = (await api.post<{ ok: boolean; error?: string }>(`/channels/${c.id}/test`, {})).data
-    if (r.ok) toast.success(`测试通知已发送`)
+    if (r.ok) toast.success('测试通知已发送')
     else toast.error(`发送失败：${r.error}`)
   } catch (e) {
     toast.error(errorText(e))
@@ -355,7 +356,7 @@ const ruleForm = reactive({
   enabled: true,
 })
 
-const noChannels = '暂无通知渠道，请在“通知渠道”标签页新建'
+const noChannels = '暂无通知渠道，请在上方通知渠道区新建'
 const ruleCheck = useFormCheck(() => ({
   name: !ruleForm.name.trim() && '请填写名称',
   events: !ruleForm.events.length && '请至少选择一个事件',
@@ -445,35 +446,25 @@ function secretHint(key: string, fallback = '') {
 </script>
 
 <template>
-  <!-- 当前标签页的主操作放在标题行右侧（与订阅页一致），手机上换到标题下方并保留文字 -->
   <PageHeader>
     <template #actions>
-      <Button v-if="tab === 'channels'" @click="newChannel"><PlusIcon /> 新建通知渠道</Button>
-      <Button v-else @click="newRule"><PlusIcon /> 新建通知规则</Button>
+      <Button @click="newChannel"><PlusIcon /> 新建通知渠道</Button>
     </template>
   </PageHeader>
 
-  <Tabs v-model="tab">
-    <div class="mb-2 flex">
-      <TabsList class="no-scrollbar max-w-full justify-start scroll-px-0.75 overflow-x-auto">
-        <TabsTrigger value="channels"
-          ><component :is="icons.channel" /> 通知渠道
+  <div class="grid gap-8">
+    <!-- 通知渠道 -->
+    <section id="channels" class="grid scroll-mt-20 gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="flex items-center gap-2 text-base font-semibold">
+          <component :is="icons.channel" class="text-muted-foreground size-4" />
+          通知渠道
           <span
-            class="bg-muted-foreground/15 text-muted-foreground min-w-5 rounded-full px-1.5 text-xs tabular-nums"
+            class="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs font-medium tabular-nums"
             >{{ channels.length }}</span
-          ></TabsTrigger
-        >
-        <TabsTrigger value="rules"
-          ><component :is="icons.notifyRules" /> 通知规则
-          <span
-            class="bg-muted-foreground/15 text-muted-foreground min-w-5 rounded-full px-1.5 text-xs tabular-nums"
-            >{{ rules.length }}</span
-          ></TabsTrigger
-        >
-      </TabsList>
-    </div>
-
-    <TabsContent value="channels" class="grid gap-3">
+          >
+        </h2>
+      </div>
       <HintText>通知内容仅包含来源、身份与字段名，不包含字段值。</HintText>
       <ListSkeleton v-if="!loaded" :rows="2" />
       <EmptyState
@@ -484,45 +475,61 @@ function secretHint(key: string, fallback = '') {
       >
         <Button @click="newChannel"><PlusIcon /> 新建通知渠道</Button>
       </EmptyState>
-      <ListRow v-for="c in channels" :key="c.id" :dim="!c.enabled">
-        <template #icon>
-          <EntityIcon :mark="channelMark(c.kind)" />
-        </template>
-        <template #title>{{ c.name }}</template>
-        <template #badges>
-          <StatusBadge v-if="!c.enabled" dot>已停用</StatusBadge>
-          <StatusBadge :tone="kindTone[c.kind]">{{ channelKinds[c.kind] }}</StatusBadge>
-          <StatusBadge v-if="rulesOf(c)" tone="neutral">{{ rulesOf(c) }} 条通知规则</StatusBadge>
-          <StatusBadge v-else tone="warning">未关联通知规则</StatusBadge>
-        </template>
-        <template #description>
-          <span class="font-mono break-all">{{ channelSummary(c) }}</span>
-        </template>
-        <template #actions>
-          <RowActions
-            :name="c.name"
-            :enabled="c.enabled"
-            :toggling="toggling === `c${c.id}`"
-            delete-title="删除通知渠道？"
-            delete-description="该渠道将同时从引用该渠道的通知规则中移除；移除后无可用渠道的通知规则将停用。"
-            @toggle="(v) => toggleChannel(c, v)"
-            @edit="editChannel(c)"
-            @remove="removeChannel(c)"
-          >
-            <Button
-              variant="outline"
-              size="sm"
-              :disabled="testing === c.id"
-              @click="testChannel(c)"
+      <div v-else class="grid gap-3">
+        <ListRow v-for="c in channels" :key="c.id" :dim="!c.enabled">
+          <template #icon>
+            <EntityIcon :mark="channelMark(c.kind)" />
+          </template>
+          <template #title>{{ c.name }}</template>
+          <template #badges>
+            <StatusBadge v-if="!c.enabled" dot>已停用</StatusBadge>
+            <StatusBadge :tone="kindTone[c.kind]">{{ channelKinds[c.kind] }}</StatusBadge>
+            <StatusBadge v-if="rulesOf(c)" tone="neutral">{{ rulesOf(c) }} 条通知规则</StatusBadge>
+            <StatusBadge v-else tone="warning">未关联通知规则</StatusBadge>
+          </template>
+          <template #description>
+            <span class="font-mono break-all">{{ channelSummary(c) }}</span>
+          </template>
+          <template #actions>
+            <RowActions
+              :name="c.name"
+              :enabled="c.enabled"
+              :toggling="toggling === `c${c.id}`"
+              delete-title="删除通知渠道？"
+              delete-description="该渠道将同时从引用该渠道的通知规则中移除；移除后无可用渠道的通知规则将停用。"
+              @toggle="(v) => toggleChannel(c, v)"
+              @edit="editChannel(c)"
+              @remove="removeChannel(c)"
             >
-              <SendHorizontalIcon /> 发送测试
-            </Button>
-          </RowActions>
-        </template>
-      </ListRow>
-    </TabsContent>
+              <Button
+                variant="outline"
+                size="sm"
+                :disabled="testing === c.id"
+                @click="testChannel(c)"
+              >
+                <SendHorizontalIcon /> 发送测试
+              </Button>
+            </RowActions>
+          </template>
+        </ListRow>
+      </div>
+    </section>
 
-    <TabsContent value="rules" class="grid gap-3">
+    <!-- 通知规则 -->
+    <section id="rules" class="grid scroll-mt-20 gap-3 border-t pt-8">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="flex items-center gap-2 text-base font-semibold">
+          <component :is="icons.notifyRules" class="text-muted-foreground size-4" />
+          通知规则
+          <span
+            class="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs font-medium tabular-nums"
+            >{{ rules.length }}</span
+          >
+        </h2>
+        <Button variant="outline" :disabled="!loaded" @click="newRule"
+          ><PlusIcon /> 新建通知规则</Button
+        >
+      </div>
       <HintText>通知规则 = 事件 + 来源 → 通知渠道；未选择来源时适用于全部来源。</HintText>
       <ListSkeleton v-if="!loaded" :rows="2" />
       <EmptyState
@@ -532,42 +539,44 @@ function secretHint(key: string, fallback = '') {
         description="通知规则定义各类事件发送至哪些通知渠道；未配置规则时不发送任何通知。"
       >
         <Button v-if="channels.length" @click="newRule"><PlusIcon /> 新建通知规则</Button>
-        <Button v-else @click="startChannel"><PlusIcon /> 新建通知渠道</Button>
+        <Button v-else @click="newChannel"><PlusIcon /> 新建通知渠道</Button>
       </EmptyState>
-      <ListRow v-for="r in rules" :key="r.id" :dim="!r.enabled">
-        <template #icon><IconTile :icon="icons.notifyRules" /></template>
-        <template #title>{{ r.name }}</template>
-        <template v-if="!r.enabled" #badges>
-          <StatusBadge dot>已停用</StatusBadge>
-        </template>
-        <template #description>
-          <span class="flex w-full flex-wrap gap-1">
-            <StatusBadge v-for="e in r.events" :key="e" :tone="eventTone(e)" dot>{{
-              eventLabel(e)
-            }}</StatusBadge>
-          </span>
-          <span class="flex w-full flex-wrap items-center gap-1.5">
-            <component :is="icons.source" class="size-3.5" />
-            {{ r.source_keys.length ? r.source_keys.map(sourceName).join('、') : '全部来源' }}
-            <ArrowRightIcon class="size-3.5" />
-            <component :is="icons.channel" class="size-3.5" />
-            {{ liveChannels(r.channel_ids).map(channelName).join('、') || '无可用渠道' }}
-          </span>
-        </template>
-        <template #actions>
-          <RowActions
-            :name="r.name"
-            :enabled="r.enabled"
-            :toggling="toggling === `r${r.id}`"
-            delete-title="删除通知规则？"
-            @toggle="(v) => toggleRule(r, v)"
-            @edit="editRule(r)"
-            @remove="removeRule(r)"
-          />
-        </template>
-      </ListRow>
-    </TabsContent>
-  </Tabs>
+      <div v-else class="grid gap-3">
+        <ListRow v-for="r in rules" :key="r.id" :dim="!r.enabled">
+          <template #icon><IconTile :icon="icons.notifyRules" /></template>
+          <template #title>{{ r.name }}</template>
+          <template v-if="!r.enabled" #badges>
+            <StatusBadge dot>已停用</StatusBadge>
+          </template>
+          <template #description>
+            <span class="flex w-full flex-wrap gap-1">
+              <StatusBadge v-for="e in r.events" :key="e" :tone="eventTone(e)" dot>{{
+                eventLabel(e)
+              }}</StatusBadge>
+            </span>
+            <span class="flex w-full flex-wrap items-center gap-1.5">
+              <component :is="icons.source" class="size-3.5" />
+              {{ r.source_keys.length ? r.source_keys.map(sourceName).join('、') : '全部来源' }}
+              <ArrowRightIcon class="size-3.5" />
+              <component :is="icons.channel" class="size-3.5" />
+              {{ liveChannels(r.channel_ids).map(channelName).join('、') || '无可用渠道' }}
+            </span>
+          </template>
+          <template #actions>
+            <RowActions
+              :name="r.name"
+              :enabled="r.enabled"
+              :toggling="toggling === `r${r.id}`"
+              delete-title="删除通知规则？"
+              @toggle="(v) => toggleRule(r, v)"
+              @edit="editRule(r)"
+              @remove="removeRule(r)"
+            />
+          </template>
+        </ListRow>
+      </div>
+    </section>
+  </div>
 
   <FormDialog
     v-model:open="chForm.open"
