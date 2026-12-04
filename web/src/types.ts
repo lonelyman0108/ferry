@@ -49,7 +49,6 @@ export interface SourceDoc {
   merge_window?: number
   notify?: string
   min_interval?: number
-  debug?: boolean
   review?: string
   probe?: ProbeSpec
   probe_interval_hours?: number
@@ -734,6 +733,9 @@ export interface Lane {
 
 export type LaneView = Lane
 
+// 记录页筛选的事件类型，与后端 internal/server/activity.go 一致。
+export type ActivityFilterType = '' | 'ingest' | 'review' | 'push' | 'notify'
+
 // 记录页时间线上的一条：回传、审核、推送、通知。
 export interface ActivityItem {
   kind: 'sync' | 'review' | 'push' | 'notify'
@@ -756,6 +758,7 @@ export interface ActivityItem {
 export interface ActivityPage {
   items: ActivityItem[]
   next: string | null
+  next_cursor?: string
 }
 
 // 系统信息，口径见后端 internal/server/system.go。来源是 file、env、default，没给出时为空。

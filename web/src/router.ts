@@ -9,6 +9,9 @@ const flow = { component: FlowView, meta: { fullBleed: true } }
 
 const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior(to) {
+    if (to.hash) return { el: to.hash, behavior: 'smooth' }
+  },
   routes: [
     { path: '/setup', component: () => import('./views/SetupView.vue'), meta: { public: true } },
     { path: '/login', component: () => import('./views/LoginView.vue'), meta: { public: true } },
@@ -50,10 +53,29 @@ const router = createRouter({
           },
         },
         { path: 'subscriptions', component: () => import('./views/SubscriptionsView.vue') },
-        { path: 'destinations', component: () => import('./views/DestinationsView.vue') },
+        {
+          path: 'destinations',
+          component: () => import('./views/DestinationsView.vue'),
+          // 推送记录并入记录页，旧链接重定向至记录页并保留筛选参数
+          beforeEnter: (to) => {
+            if (to.query.tab !== 'pushes') return true
+            const query: Record<string, string> = { type: 'push' }
+            if (typeof to.query.source === 'string' && to.query.source) {
+              query.source = to.query.source
+            }
+            if (typeof to.query.destination === 'string' && to.query.destination) {
+              query.destination = to.query.destination
+            }
+            if (to.query.status === 'failed' || to.query.status === 'retrying') {
+              query.result = 'problem'
+            }
+            return { path: '/activity', query }
+          },
+        },
         { path: 'notify', component: () => import('./views/NotifyView.vue') },
         { path: 'activity', component: () => import('./views/ActivityView.vue') },
-        { path: 'settings/network', component: () => import('./views/NetworkSettingsView.vue') },
+        // 网络设置并入连接与网络页，旧书签重定向至对应分区
+        { path: 'settings/network', redirect: { path: '/settings', hash: '#network' } },
         { path: 'settings/system', component: () => import('./views/SystemView.vue') },
         {
           path: 'settings',

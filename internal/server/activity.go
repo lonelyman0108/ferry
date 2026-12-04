@@ -430,7 +430,7 @@ func activityPushes(db *gorm.DB, n entityNames, f activityFilter) ([]activityIte
 	for _, j := range jobs {
 		b, hasBinding := n.bindings[j.BindingID]
 		destName := n.dests[b.DestinationID]
-		title := "推送到 " + destName
+		title := "推送至 " + destName
 		switch {
 		case !hasBinding:
 			title = "推送（规则已删除）"

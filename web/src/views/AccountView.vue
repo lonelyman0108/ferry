@@ -1,20 +1,10 @@
 <script setup lang="ts">
-import {
-  KeyRoundIcon,
-  LockKeyholeIcon,
-  MonitorIcon,
-  MoonIcon,
-  PaletteIcon,
-  PlusIcon,
-  SunIcon,
-} from '@lucide/vue'
-import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { KeyRoundIcon, LockKeyholeIcon, PlusIcon } from '@lucide/vue'
+import { nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { api, errorText } from '@/api'
-import { setThemeMode, themeMode, type ThemeMode } from '@/lib/theme'
-import ChoiceCards from '@/components/ChoiceCards.vue'
 import ConfirmButton from '@/components/ConfirmButton.vue'
 import CopyField from '@/components/CopyField.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -30,37 +20,14 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { fmtAgo, fmtTime } from '@/format'
 import { useFormCheck } from '@/lib/form'
 import { useAuth } from '@/stores/auth'
 import type { ApiToken } from '@/types'
 
-// 当前登录用户自己的设置：登录密码和 API 令牌。系统级的配置（访问地址、审计日志）在系统设置里。
+// 当前登录账户的密码与只读 API 令牌设置。
 const route = useRoute()
-const router = useRouter()
 const auth = useAuth()
-const tabs = ['password', 'tokens', 'appearance']
-
-// 深浅色存在这台浏览器里，换一台设备要重新选。
-const themeOptions = [
-  {
-    value: 'system' as const,
-    label: '跟随系统',
-    description: '随系统深浅色设置自动切换',
-    icon: MonitorIcon,
-  },
-  { value: 'light' as const, label: '浅色', icon: SunIcon },
-  { value: 'dark' as const, label: '深色', icon: MoonIcon },
-]
-const theme = computed<ThemeMode>({ get: () => themeMode.value, set: (v) => setThemeMode(v) })
-const tab = computed({
-  get: () =>
-    typeof route.query.tab === 'string' && tabs.includes(route.query.tab)
-      ? route.query.tab
-      : 'password',
-  set: (v: string) => void router.replace({ query: { ...route.query, tab: v } }),
-})
 const busy = ref(false)
 
 // ---- 修改密码 ----
@@ -129,142 +96,151 @@ async function revokeToken(t: ApiToken) {
   }
 }
 
+function scrollToTokensIfNeeded() {
+  if (route.query.tab === 'tokens' || route.hash === '#tokens') {
+    void nextTick(() => {
+      document.getElementById('tokens')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }
+}
+
 onMounted(async () => {
   try {
     await loadTokens()
   } catch (e) {
     toast.error(errorText(e))
   }
+  scrollToTokensIfNeeded()
 })
+
+watch([() => route.query.tab, () => route.hash], scrollToTokensIfNeeded)
 </script>
 
 <template>
   <PageHeader />
 
-  <Tabs v-model="tab">
-    <div class="mb-2 flex flex-wrap items-center gap-2">
-      <TabsList class="mr-auto">
-        <TabsTrigger value="password"><LockKeyholeIcon /> 修改密码</TabsTrigger>
-        <TabsTrigger value="tokens"><KeyRoundIcon /> API 令牌</TabsTrigger>
-        <TabsTrigger value="appearance"><PaletteIcon /> 外观</TabsTrigger>
-      </TabsList>
-      <Button v-if="tab === 'tokens'" @click="openToken"><PlusIcon /> 新建令牌</Button>
-    </div>
-
-    <TabsContent value="password">
-      <Card class="max-w-md">
-        <CardHeader>
-          <CardTitle class="flex items-center gap-2"
-            ><LockKeyholeIcon class="text-muted-foreground size-4" />修改密码 ·
-            {{ auth.user?.username }}</CardTitle
-          >
-          <CardDescription>修改后其他登录会话将失效。</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form class="grid gap-4" @submit.prevent="changePassword">
-            <input
-              type="text"
-              :value="auth.user?.username"
-              name="username"
-              autocomplete="username"
-              class="hidden"
-              readonly
+  <div class="grid max-w-3xl gap-6">
+    <!-- 修改密码 -->
+    <Card id="password" class="scroll-mt-20">
+      <CardHeader>
+        <CardTitle class="flex items-center gap-2">
+          <LockKeyholeIcon class="text-muted-foreground size-4" />
+          修改密码 · {{ auth.user?.username }}
+        </CardTitle>
+        <CardDescription>修改后其他登录会话将失效。</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form class="grid max-w-md gap-4" @submit.prevent="changePassword">
+          <input
+            type="text"
+            :value="auth.user?.username"
+            name="username"
+            autocomplete="username"
+            class="hidden"
+            readonly
+          />
+          <FormField label="当前密码" for="pw-old" :error="pwCheck.errors.old">
+            <Input id="pw-old" v-model="pw.old" type="password" autocomplete="current-password" />
+          </FormField>
+          <FormField label="新密码" for="pw-new" :error="pwCheck.errors.next">
+            <Input
+              id="pw-new"
+              v-model="pw.next"
+              type="password"
+              autocomplete="new-password"
+              placeholder="至少 8 个字符"
             />
-            <FormField label="当前密码" for="pw-old" :error="pwCheck.errors.old">
-              <Input id="pw-old" v-model="pw.old" type="password" autocomplete="current-password" />
-            </FormField>
-            <FormField label="新密码" for="pw-new" :error="pwCheck.errors.next">
-              <Input
-                id="pw-new"
-                v-model="pw.next"
-                type="password"
-                autocomplete="new-password"
-                placeholder="至少 8 个字符"
-              />
-            </FormField>
-            <FormField label="确认新密码" for="pw-confirm" :error="pwCheck.errors.confirm">
-              <Input
-                id="pw-confirm"
-                v-model="pw.confirm"
-                type="password"
-                autocomplete="new-password"
-              />
-            </FormField>
-            <div><Button type="submit" :disabled="busy">修改密码</Button></div>
-          </form>
-        </CardContent>
-      </Card>
-    </TabsContent>
+          </FormField>
+          <FormField label="确认新密码" for="pw-confirm" :error="pwCheck.errors.confirm">
+            <Input
+              id="pw-confirm"
+              v-model="pw.confirm"
+              type="password"
+              autocomplete="new-password"
+            />
+          </FormField>
+          <div><Button type="submit" :disabled="busy">修改密码</Button></div>
+        </form>
+      </CardContent>
+    </Card>
 
-    <TabsContent value="appearance">
-      <Card class="max-w-xl">
-        <CardHeader>
-          <CardTitle>深浅色</CardTitle>
-          <CardDescription>仅对当前浏览器生效。</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <ChoiceCards v-model="theme" :options="themeOptions" :cols="3" label="深浅色" />
-        </CardContent>
-      </Card>
-    </TabsContent>
-
-    <TabsContent value="tokens" class="grid gap-3">
-      <HintText>
-        API 令牌为只读权限，可读取来源、身份、历史值与审计记录；不支持写入，不返回敏感原值。认证头：
-        <code class="bg-muted rounded px-1 font-mono">Authorization: Bearer &lt;token&gt;</code>
-      </HintText>
-      <Alert v-if="newToken" class="border-warning/40 bg-warning/5">
-        <AlertDescription class="grid gap-2">
-          <p>新令牌仅显示一次，请立即复制：</p>
-          <CopyField :value="newToken" label="令牌" />
-        </AlertDescription>
-      </Alert>
-      <ListSkeleton v-if="!tokens" :rows="2" />
-      <EmptyState
-        v-else-if="!tokens.length"
-        :icon="KeyRoundIcon"
-        title="暂无 API 令牌"
-        description="供监控脚本等只读调用方使用；未使用 API 时无需创建。"
-      >
-        <Button @click="openToken"><PlusIcon /> 新建令牌</Button>
-      </EmptyState>
-      <template v-else>
-        <ListRow v-for="t in tokens" :key="t.id" :dim="!!t.revoked_at">
-          <template #icon><IconTile :icon="KeyRoundIcon" /></template>
-          <template #title>{{ t.name }}</template>
-          <template #badges>
-            <StatusBadge
-              v-if="t.revoked_at"
-              tone="neutral"
-              dot
-              :title="`吊销于 ${fmtTime(t.revoked_at)}`"
-              >已吊销</StatusBadge
+    <!-- API 令牌 -->
+    <Card id="tokens" class="scroll-mt-20">
+      <CardHeader class="flex flex-row flex-wrap items-start justify-between gap-3">
+        <div class="grid gap-1.5">
+          <CardTitle class="flex items-center gap-2">
+            <KeyRoundIcon class="text-muted-foreground size-4" />
+            API 令牌
+            <span
+              v-if="tokens"
+              class="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs font-medium tabular-nums"
+              >{{ tokens.length }}</span
             >
-          </template>
-          <template #description>
-            <span class="font-mono">{{ t.prefix }}…</span>
-            <span>创建于 {{ fmtTime(t.created_at) }}</span>
-            <span :title="t.last_used_at ? fmtTime(t.last_used_at) : ''">{{
-              t.last_used_at ? `最近使用 ${fmtAgo(t.last_used_at)}` : '从未使用'
-            }}</span>
-          </template>
-          <template v-if="!t.revoked_at" #actions>
-            <ConfirmButton
-              title="吊销令牌？"
-              description="令牌将立即失效，且无法恢复。"
-              confirm-text="吊销"
-              variant="outline"
-              size="sm"
-              class="text-destructive hover:bg-destructive/10 hover:text-destructive"
-              @confirm="revokeToken(t)"
-            >
-              吊销
-            </ConfirmButton>
-          </template>
-        </ListRow>
-      </template>
-    </TabsContent>
-  </Tabs>
+          </CardTitle>
+          <CardDescription>
+            只读权限，可读取来源、身份、历史值与审计记录；不支持写入，不返回敏感原值。
+          </CardDescription>
+        </div>
+        <Button size="sm" @click="openToken"><PlusIcon /> 新建令牌</Button>
+      </CardHeader>
+      <CardContent class="grid gap-3">
+        <HintText>
+          认证头：
+          <code class="bg-muted rounded px-1 font-mono">Authorization: Bearer &lt;token&gt;</code>
+        </HintText>
+        <Alert v-if="newToken" class="border-warning/40 bg-warning/5">
+          <AlertDescription class="grid gap-2">
+            <p>新令牌仅显示一次，请立即复制：</p>
+            <CopyField :value="newToken" label="令牌" />
+          </AlertDescription>
+        </Alert>
+        <ListSkeleton v-if="!tokens" :rows="2" />
+        <EmptyState
+          v-else-if="!tokens.length"
+          :icon="KeyRoundIcon"
+          title="暂无 API 令牌"
+          description="供监控脚本等只读调用方使用；未使用 API 时无需创建。"
+        >
+          <Button @click="openToken"><PlusIcon /> 新建令牌</Button>
+        </EmptyState>
+        <div v-else class="grid gap-2.5">
+          <ListRow v-for="t in tokens" :key="t.id" :dim="!!t.revoked_at">
+            <template #icon><IconTile :icon="KeyRoundIcon" /></template>
+            <template #title>{{ t.name }}</template>
+            <template #badges>
+              <StatusBadge
+                v-if="t.revoked_at"
+                tone="neutral"
+                dot
+                :title="`吊销于 ${fmtTime(t.revoked_at)}`"
+                >已吊销</StatusBadge
+              >
+            </template>
+            <template #description>
+              <span class="font-mono">{{ t.prefix }}…</span>
+              <span>创建于 {{ fmtTime(t.created_at) }}</span>
+              <span :title="t.last_used_at ? fmtTime(t.last_used_at) : ''">{{
+                t.last_used_at ? `最近使用 ${fmtAgo(t.last_used_at)}` : '从未使用'
+              }}</span>
+            </template>
+            <template v-if="!t.revoked_at" #actions>
+              <ConfirmButton
+                title="吊销令牌？"
+                description="令牌将立即失效，且无法恢复。"
+                confirm-text="吊销"
+                variant="outline"
+                size="sm"
+                class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                @confirm="revokeToken(t)"
+              >
+                吊销
+              </ConfirmButton>
+            </template>
+          </ListRow>
+        </div>
+      </CardContent>
+    </Card>
+  </div>
 
   <FormDialog
     v-model:open="tokenOpen"

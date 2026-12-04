@@ -4,9 +4,12 @@ import {
   ExternalLinkIcon,
   FileUpIcon,
   KeyRoundIcon,
+  MoreHorizontalIcon,
   PackageSearchIcon,
+  PencilIcon,
   PlusIcon,
   RouteIcon,
+  Share2Icon,
   VariableIcon,
 } from '@lucide/vue'
 import { onMounted, ref } from 'vue'
@@ -18,12 +21,19 @@ import EmptyState from '@/components/EmptyState.vue'
 import { type Badge, sourceAlerts } from '@/components/flow/nodes'
 import ListSkeleton from '@/components/ListSkeleton.vue'
 import SourceEditor from './SourceEditor.vue'
+import SourceExportDialog from './SourceExportDialog.vue'
 import SourceImportDialog from './SourceImportDialog.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import RowActions from '@/components/RowActions.vue'
 import SourceAvatar from '@/components/SourceAvatar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { fmtAgo } from '@/format'
 import { icons } from '@/lib/icons'
 import { useFlow } from '@/stores/flow'
@@ -36,6 +46,7 @@ const router = useRouter()
 const route = useRoute()
 const list = ref<SourceSummary[] | null>(null)
 const showImport = ref(false)
+const exportSourceId = ref<number | null>(null)
 
 function openImport() {
   showImport.value = true
@@ -116,9 +127,6 @@ async function toggle(s: SourceSummary, enabled: boolean) {
 <template>
   <PageHeader>
     <template #actions>
-      <Button variant="outline" @click="router.push('/sources/hub')"
-        ><PackageSearchIcon /> 浏览仓库</Button
-      >
       <Button variant="outline" @click="openImport"><FileUpIcon /> 导入</Button>
       <Button @click="router.push('/sources/new')"><PlusIcon /> 新建来源</Button>
     </template>
@@ -186,7 +194,35 @@ async function toggle(s: SourceSummary, enabled: boolean) {
           :toggling="toggling === s.id"
           class="relative z-10"
           @toggle="(v) => toggle(s, v)"
-        />
+        >
+          <DropdownMenu>
+            <DropdownMenuTrigger as-child>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                :aria-label="`更多操作「${s.name}」`"
+                title="更多"
+              >
+                <MoreHorizontalIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                @select="router.push({ path: `/sources/${s.id}`, query: { edit: 'rules' } })"
+              >
+                <PencilIcon /> 编辑读取规则
+              </DropdownMenuItem>
+              <DropdownMenuItem @select="exportSourceId = s.id">
+                <Share2Icon /> 导出与分享
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                @select="router.push({ path: `/sources/${s.id}`, query: { setup: '1' } })"
+              >
+                <component :is="icons.checklist" /> 接入清单
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </RowActions>
       </div>
       <div class="text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 text-xs">
         <span class="flex items-center gap-1"
@@ -226,6 +262,12 @@ async function toggle(s: SourceSummary, enabled: boolean) {
     :initial-url="typeof route.query.url === 'string' ? route.query.url : undefined"
     @close="closeImport"
     @imported="onImported"
+  />
+
+  <SourceExportDialog
+    :open="exportSourceId !== null"
+    :source-id="exportSourceId ?? undefined"
+    @close="exportSourceId = null"
   />
 
   <SourceEditor

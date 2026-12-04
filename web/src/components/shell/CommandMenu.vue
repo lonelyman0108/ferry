@@ -93,7 +93,7 @@ function run(fn: () => void) {
 <template>
   <!-- 筛选按条目的文字内容匹配，不看 value（value 只用来区分条目）。类别词和别名放在带 hidden 的元素里：
        进入文字内容、参与匹配，但不显示，也不进读屏名称。页面条目另带页面说明和 keywords，
-       搜页内标签页的名称（如通知规则、推送记录、审计日志）也能找到所在的页面。
+       搜页内分区或标签页的名称（如通知规则、同步与推送、审计日志、GitHub 代理）也能找到所在的页面。
        副文本用 CommandShortcut：它靠右，并让 CommandItem 末尾那个不可见的勾选图标不再占位，各行副文本右端对齐。 -->
   <CommandDialog
     v-model:open="commandOpen"
@@ -135,7 +135,7 @@ function run(fn: () => void) {
           >
             <component :is="p.icon ?? m.icon" />
             {{ p.label === m.label ? m.label : `${m.label} · ${p.label}` }}
-            <span hidden>页面 {{ p.description }} {{ p.keywords }}</span>
+            <span hidden>页面 {{ p.description }} {{ p.keywords ?? '' }}</span>
           </CommandItem>
         </template>
       </CommandGroup>

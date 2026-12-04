@@ -131,13 +131,12 @@ func TestCheckProbeHostMismatch(t *testing.T) {
 func TestCheckWarnings(t *testing.T) {
 	d := validDoc()
 	d.Notify = source.NotifyChanged
-	d.Debug = true
 	r := Check(d)
 	if !hasCode(r.Warnings, CodeNotifyNotAlways) {
 		t.Errorf("应警告 notify != always：%v", r.Warnings)
 	}
 	if len(r.Warnings) != 1 {
-		t.Errorf("不应再产生已废弃的调试模式警告：%v", r.Warnings)
+		t.Errorf("警告条数不符：%v", r.Warnings)
 	}
 }
 

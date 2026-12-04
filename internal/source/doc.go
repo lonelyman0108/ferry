@@ -66,8 +66,6 @@ type Doc struct {
 	MergeWindow   *int   `json:"merge_window,omitempty"`
 	Notify        string `json:"notify,omitempty"`
 	MinInterval   *int   `json:"min_interval,omitempty"`
-	// Debug 已废弃且不再持久化或下发，仅临时保留以兼容旧表单提交。
-	Debug bool `json:"debug,omitempty"`
 	// Review 为 manual 时新值要人工审核才生效。
 	Review string `json:"review,omitempty"`
 	// Probe 是可选的主动探测，批次关闭时用新值请求一次目标服务确认有效。
