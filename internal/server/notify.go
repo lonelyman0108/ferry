@@ -54,7 +54,7 @@ func (s *Server) notifier() (*notify.Service, error) {
 	}
 	db := s.store().DB
 	return &notify.Service{DB: db, HTTP: s.HTTP, Decrypt: s.channelConfig, Audit: func(action, target, detail string) {
-		_ = db.Create(&store.AuditLog{Actor: "system", Action: truncate(action, 64), Target: truncate(target, 128), Detail: detail, At: s.now()}).Error
+		_ = db.Create(&store.AuditLog{Actor: "system", Action: store.TruncateUTF8(action, 64), Target: store.TruncateUTF8(target, 128), Detail: detail, At: s.now()}).Error
 	}}, nil
 }
 

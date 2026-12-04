@@ -190,10 +190,23 @@ func syncChildren(tx *gorm.DB, sourceID uint, d Doc) error {
 		return err
 	}
 	fs := make([]store.Field, len(d.Fields))
+	wantedFields := make(map[string]bool, len(d.Fields))
 	for i, f := range d.Fields {
 		fs[i] = store.Field{
 			SourceID: sourceID, Key: f.Key, Name: f.Name, Matcher: f.Matcher, In: f.In, Path: f.Path, RegexOn: f.RegexOn,
 			Type: f.Type, Sensitive: f.Sensitive, MinLen: f.MinLen, MaxLen: f.MaxLen, Pattern: f.Pattern, Position: i,
+		}
+		wantedFields[f.Key] = true
+	}
+	var removedFieldIDs []uint
+	for _, f := range oldF {
+		if !wantedFields[f.Key] {
+			removedFieldIDs = append(removedFieldIDs, f.ID)
+		}
+	}
+	if len(removedFieldIDs) > 0 {
+		if err := tx.Where("field_id IN ?", removedFieldIDs).Delete(&store.Version{}).Error; err != nil {
+			return err
 		}
 	}
 	if err := sync(tx, oldF, fs, func(f store.Field) string { return f.Key }, func(f *store.Field, id uint) { f.ID = id }, func(f store.Field) uint { return f.ID }); err != nil {

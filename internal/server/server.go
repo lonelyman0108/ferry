@@ -198,6 +198,7 @@ func (s *Server) Handler() http.Handler {
 				r.Post("/sources/import/preview", s.handleImportPreview)
 				r.Post("/sources/import", s.handleImportSource)
 				r.Put("/sources/{id}", s.handleUpdateSource)
+				r.Patch("/sources/{id}", s.handlePatchSource)
 				r.Delete("/sources/{id}", s.handleDeleteSource)
 				r.Post("/sources/try", s.handleTrySource)
 				r.Post("/repos", s.handleCreateRepo)

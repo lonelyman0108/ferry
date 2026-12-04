@@ -26,9 +26,10 @@ import StatusBadge from '@/components/StatusBadge.vue'
 import { Button } from '@/components/ui/button'
 import { fmtAgo } from '@/format'
 import { icons } from '@/lib/icons'
+import { useFlow } from '@/stores/flow'
 import { useOverview } from '@/stores/overview'
 import { useSourceIcons } from '@/stores/sourceIcons'
-import type { SourceSummary, SourceView, Subscription } from '@/types'
+import type { SourceSummary, Subscription } from '@/types'
 
 const props = defineProps<{ editing?: string; importing?: boolean }>()
 const router = useRouter()
@@ -58,6 +59,7 @@ async function onImported(singleId?: number) {
 
 // 卡片上的接入状态：读取它的订阅数来自订阅列表，推送规则数和最近回传来自总览。
 const overview = useOverview()
+const flow = useFlow()
 const subs = ref<Subscription[]>([])
 const subsOf = (s: SourceSummary) =>
   subs.value.filter((x) => x.all_sources || x.source_keys.includes(s.key)).length
@@ -96,15 +98,14 @@ async function onSaved(id: number) {
     await router.replace({ path: `/sources/${id}`, query: { edit: 'setup' } })
 }
 
-// 卡片上的启用开关：来源按整份文档读写，先取完整定义再改 enabled 保存。
+// 卡片上的启用开关：局部更新 enabled，并刷新总览与流向图缓存。
 const toggling = ref(0)
 async function toggle(s: SourceSummary, enabled: boolean) {
   toggling.value = s.id
   try {
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { id, updated_at, ...doc } = (await api.get<SourceView>(`/sources/${s.id}`)).data
-    await api.put(`/sources/${s.id}`, { ...doc, enabled })
+    await api.patch(`/sources/${s.id}`, { enabled })
     s.enabled = enabled
+    await Promise.all([overview.load(), flow.load().catch(() => {})])
   } catch (e) {
     toast.error(errorText(e))
   } finally {

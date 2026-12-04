@@ -226,19 +226,21 @@ type Identity struct {
 // 批次状态。
 const (
 	BatchCollecting = "collecting"
+	BatchProcessing = "processing"
 	BatchDone       = "done"
 )
 
 // Batch 把同一订阅在合并窗口内回传的同一来源字段合成一次更新，窗口关闭后统一定身份、校验、生效。
 type Batch struct {
-	ID             uint      `gorm:"primaryKey"`
-	SourceID       uint      `gorm:"not null;index"`
-	SubscriptionID uint      `gorm:"not null;index"`
-	IdentityID     *uint     `gorm:"index"`
-	Status         string    `gorm:"size:16;not null;index"`
-	ClosesAt       time.Time `gorm:"not null;index"`
-	ProcessedAt    *time.Time
-	CreatedAt      time.Time
+	ID              uint      `gorm:"primaryKey"`
+	SourceID        uint      `gorm:"not null;index"`
+	SubscriptionID  uint      `gorm:"not null;index"`
+	IdentityID      *uint     `gorm:"index"`
+	HintIdentityKey string    `gorm:"size:255;not null;default:''"`
+	Status          string    `gorm:"size:16;not null;index"`
+	ClosesAt        time.Time `gorm:"not null;index"`
+	ProcessedAt     *time.Time
+	CreatedAt       time.Time
 }
 
 // 版本状态。

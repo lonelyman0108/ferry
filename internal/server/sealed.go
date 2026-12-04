@@ -249,7 +249,7 @@ func (s *Server) writeSealed(w http.ResponseWriter, r *http.Request, keys *trans
 // sealedUnauthorized 拒绝解不开的请求，不区分是编号不存在、被篡改还是密钥不对。
 // 同一个编号（编号不存在时按来源 IP）每 10 分钟最多记一条审计，免得被刷屏。
 func (s *Server) sealedUnauthorized(w http.ResponseWriter, r *http.Request, m *store.Subscription, kid string) {
-	actor, target, key := "system", "kid:"+truncate(kid, 32), "ip:"+clientIP(r)
+	actor, target, key := "system", "kid:"+store.TruncateUTF8(kid, 32), "ip:"+clientIP(r)
 	if m != nil {
 		actor, target, key = "subscription:"+strconv.FormatUint(uint64(m.ID), 10), "subscription:"+m.Name, "kid:"+kid
 	}

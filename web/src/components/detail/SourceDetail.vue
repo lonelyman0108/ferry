@@ -15,13 +15,13 @@ import { api, errorText } from '@/api'
 import ActivityList from '@/components/flow/ActivityList.vue'
 import { clientName } from '@/components/flow/inbox'
 import InboxItem from '@/components/flow/InboxItem.vue'
-import { bindingBadges, deviceBadges, destStates, isSoon } from '@/components/flow/nodes'
+import { bindingBadges, deviceBadges, destStates, expiryTone } from '@/components/flow/nodes'
 import EntityIcon from '@/components/EntityIcon.vue'
 import SourceAvatar from '@/components/SourceAvatar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import { fmtAgo, fmtTime, fmtUntil, secondaryKey } from '@/format'
+import { expiryState, fmtAgo, fmtTime, fmtUntil, secondaryKey } from '@/format'
 import { destMark, deviceMark, icons } from '@/lib/icons'
 import IdentityDialog from '@/views/IdentityDialog.vue'
 import SourceEditor from '@/views/sources/SourceEditor.vue'
@@ -117,7 +117,7 @@ const summary = computed(() => {
     {
       label: '最早过期',
       value: s.expires_at ? fmtUntil(s.expires_at) : '—',
-      tone: isSoon(s.expires_at) ? ('warning' as const) : undefined,
+      tone: expiryTone(s.expires_at),
     },
     { label: '最近回传', value: fmtAgo(s.last_seen_at) },
     {
@@ -193,6 +193,21 @@ async function processBatch(b: Batch) {
 }
 
 const identityLabel = (key: string) => (key === 'default' ? '默认身份' : key)
+
+function fieldExpiryClass(v?: string | null) {
+  const st = expiryState(v)
+  if (st === 'expired') return 'text-destructive'
+  if (st === 'expiring') return 'text-warning'
+  return 'text-muted-foreground'
+}
+
+function fieldExpiryText(v?: string | null) {
+  if (!v || v.startsWith('0001-')) return ''
+  if (expiryState(v) === 'expired') return '已过期'
+  const until = fmtUntil(v)
+  if (until === '—') return ''
+  return until === '已过期' ? '已过期' : `${until}过期`
+}
 </script>
 
 <template>
@@ -312,9 +327,9 @@ const identityLabel = (key: string) => (key === 'default' ? '默认身份' : key
                 </dd>
                 <dd
                   class="text-xs whitespace-nowrap"
-                  :class="isSoon(f.current?.expires_at) ? 'text-warning' : 'text-muted-foreground'"
+                  :class="fieldExpiryClass(f.current?.expires_at)"
                 >
-                  {{ f.current?.expires_at ? fmtUntil(f.current.expires_at) + '过期' : '' }}
+                  {{ fieldExpiryText(f.current?.expires_at) }}
                 </dd>
               </div>
             </dl>

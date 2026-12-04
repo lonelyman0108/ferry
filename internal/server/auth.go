@@ -186,7 +186,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	sess := store.Session{
 		ID: hash, UserID: u.ID, ExpiresAt: now.Add(sessionTTL), LastSeenAt: now,
-		IP: ip, UserAgent: truncate(r.UserAgent(), 255),
+		IP: ip, UserAgent: store.TruncateUTF8(r.UserAgent(), 255),
 	}
 	if err := db.Create(&sess).Error; err != nil {
 		s.internalError(w, r, err)
@@ -246,13 +246,6 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, id.actor(), "auth.password_changed", "", "")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
 }
 
 // loginLimiter 按来源 IP 统计失败次数，窗口内超过上限就拒绝登录。只在内存里，重启清零。

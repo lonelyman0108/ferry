@@ -189,8 +189,8 @@ func RewriteMirrorURL(targetURL, mirrorPrefix string) string {
 // LoadConfig 从数据库的 settings 表读取 GitHub 网络配置，并解密代理地址。
 func LoadConfig(ctx context.Context, db *gorm.DB, box *secret.Box) (Config, error) {
 	var rows []store.Setting
-	keys := []string{SettingMode, SettingMirrorPrefix, SettingProxyURL}
-	if err := db.WithContext(ctx).Where("`key` IN ?", keys).Find(&rows).Error; err != nil {
+	keys := []any{SettingMode, SettingMirrorPrefix, SettingProxyURL}
+	if err := db.WithContext(ctx).Where(clause.IN{Column: clause.Column{Name: "key"}, Values: keys}).Find(&rows).Error; err != nil {
 		return Config{Mode: ModeDirect}, err
 	}
 	kv := make(map[string]string, len(rows))

@@ -1,4 +1,4 @@
-import { fmtAgo, fmtUntil } from '@/format'
+import { expiryState, fmtAgo, fmtUntil } from '@/format'
 import type { Tone } from '@/lib/tone'
 import {
   type Flow,
@@ -61,8 +61,12 @@ export function sourceBadges(s: OverviewSource): Badge[] {
   return s.enabled ? sourceAlerts(s) : [stopped, ...sourceAlerts(s)]
 }
 
-export const isSoon = (v?: string | null) =>
-  !!v && new Date(v).getTime() - Date.now() < 3 * 86400_000
+export function expiryTone(v?: string | null): 'danger' | 'warning' | undefined {
+  const st = expiryState(v)
+  if (st === 'expired') return 'danger'
+  if (st === 'expiring') return 'warning'
+  return undefined
+}
 
 export function sourceMeta(s: OverviewSource) {
   if (!s.enabled) return []
@@ -71,7 +75,7 @@ export function sourceMeta(s: OverviewSource) {
     {
       label: '最早过期',
       value: s.expires_at ? fmtUntil(s.expires_at) : '—',
-      tone: isSoon(s.expires_at) ? ('warning' as const) : undefined,
+      tone: expiryTone(s.expires_at),
     },
     { label: '最近回传', value: fmtAgo(s.last_seen_at) },
   ]

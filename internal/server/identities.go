@@ -57,7 +57,7 @@ func (s *Server) viewVersion(v store.Version, f store.Field) (versionView, error
 	if err != nil {
 		return out, err
 	}
-	if f.Sensitive {
+	if f.Sensitive || v.Sealed {
 		out.Value, out.Masked = mask(val), true
 	} else {
 		out.Value = val
