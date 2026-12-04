@@ -7,12 +7,22 @@ import (
 	"net/http"
 	"time"
 
+	"gorm.io/gorm/clause"
+
 	"github.com/lonelyman0108/ferry/internal/ghnet"
+	"github.com/lonelyman0108/ferry/internal/notify"
+	"github.com/lonelyman0108/ferry/internal/store"
 )
 
 type networkSettingsView struct {
 	ghnet.Config
-	Presets []ghnet.MirrorPreset `json:"presets"`
+	AdminURL string               `json:"admin_url"`
+	Presets  []ghnet.MirrorPreset `json:"presets"`
+}
+
+type networkSettingsInput struct {
+	ghnet.Config
+	AdminURL *string `json:"admin_url,omitempty"`
 }
 
 type networkTestResult struct {
@@ -35,6 +45,27 @@ func (s *Server) githubClient(ctx context.Context, timeout time.Duration) (*http
 	return ghnet.NewHTTPClient(cfg, timeout, baseRT)
 }
 
+func (s *Server) loadAdminURL(ctx context.Context) string {
+	var row store.Setting
+	if err := s.store().DB.WithContext(ctx).Where(map[string]any{"key": notify.SettingAdminURL}).First(&row).Error; err != nil {
+		return ""
+	}
+	return notify.NormalizeAdminURL(row.Value)
+}
+
+func (s *Server) saveAdminURL(ctx context.Context, raw string) (string, error) {
+	if err := notify.ValidateAdminURL(raw); err != nil {
+		return "", err
+	}
+	normalized := notify.NormalizeAdminURL(raw)
+	entry := store.Setting{Key: notify.SettingAdminURL, Value: normalized, UpdatedAt: s.now()}
+	err := s.store().DB.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+	}).Create(&entry).Error
+	return normalized, err
+}
+
 func (s *Server) handleGetNetworkSettings(w http.ResponseWriter, r *http.Request) {
 	box, err := s.box()
 	if err != nil {
@@ -47,15 +78,22 @@ func (s *Server) handleGetNetworkSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, networkSettingsView{
-		Config:  cfg.Masked(),
-		Presets: ghnet.Presets,
+		Config:   cfg.Masked(),
+		AdminURL: s.loadAdminURL(r.Context()),
+		Presets:  ghnet.Presets,
 	})
 }
 
 func (s *Server) handleUpdateNetworkSettings(w http.ResponseWriter, r *http.Request) {
-	var in ghnet.Config
+	var in networkSettingsInput
 	if !decodeJSON(w, r, &in) {
 		return
+	}
+	if in.AdminURL != nil {
+		if err := notify.ValidateAdminURL(*in.AdminURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	box, err := s.box()
 	if err != nil {
@@ -67,25 +105,35 @@ func (s *Server) handleUpdateNetworkSettings(w http.ResponseWriter, r *http.Requ
 		s.internalError(w, r, err)
 		return
 	}
-	in.ProxyURL = ghnet.ResolveProxyURL(in.ProxyURL, stored.ProxyURL)
-	if err := ghnet.SaveConfig(r.Context(), s.store().DB, box, in); err != nil {
+	in.Config.ProxyURL = ghnet.ResolveProxyURL(in.Config.ProxyURL, stored.ProxyURL)
+	if err := ghnet.SaveConfig(r.Context(), s.store().DB, box, in.Config); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	adminURL := s.loadAdminURL(r.Context())
+	if in.AdminURL != nil {
+		var saveErr error
+		adminURL, saveErr = s.saveAdminURL(r.Context(), *in.AdminURL)
+		if saveErr != nil {
+			s.internalError(w, r, saveErr)
+			return
+		}
 	}
 
 	s.updateMu.Lock()
 	s.update = nil
 	s.updateMu.Unlock()
 
-	s.audit(r, identityFrom(r.Context()).actor(), "settings.network_update", "settings:GitHub 网络", in.Mode)
+	s.audit(r, identityFrom(r.Context()).actor(), "settings.network_update", "settings:GitHub 网络", in.Config.Mode)
 	writeJSON(w, http.StatusOK, networkSettingsView{
-		Config:  in.Masked(),
-		Presets: ghnet.Presets,
+		Config:   in.Config.Masked(),
+		AdminURL: adminURL,
+		Presets:  ghnet.Presets,
 	})
 }
 
 func (s *Server) handleTestNetworkSettings(w http.ResponseWriter, r *http.Request) {
-	var in ghnet.Config
+	var in networkSettingsInput
 	if !decodeJSON(w, r, &in) {
 		return
 	}
@@ -99,8 +147,8 @@ func (s *Server) handleTestNetworkSettings(w http.ResponseWriter, r *http.Reques
 		s.internalError(w, r, err)
 		return
 	}
-	in.ProxyURL = ghnet.ResolveProxyURL(in.ProxyURL, stored.ProxyURL)
-	if err := in.Validate(); err != nil {
+	in.Config.ProxyURL = ghnet.ResolveProxyURL(in.Config.ProxyURL, stored.ProxyURL)
+	if err := in.Config.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -109,7 +157,7 @@ func (s *Server) handleTestNetworkSettings(w http.ResponseWriter, r *http.Reques
 	if s.HTTP != nil {
 		baseRT = s.HTTP.Transport
 	}
-	client, err := ghnet.NewHTTPClient(in, 8*time.Second, baseRT)
+	client, err := ghnet.NewHTTPClient(in.Config, 8*time.Second, baseRT)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

@@ -39,9 +39,11 @@ func TestSubscriptionFlow(t *testing.T) {
 
 	h.do("POST", "/api/v1/sources", ninebotDoc(t), nil)
 	other := ninebotDoc(t)
-	other.Key, other.Name = "other", "另一个"
+	other.Key, other.Name, other.Probe = "other", "另一个", nil
 	other.Matchers[0].Host, other.Matchers[1].Host = "api.other.com", "api.other.com"
-	h.do("POST", "/api/v1/sources", other, nil)
+	if code := h.do("POST", "/api/v1/sources", other, nil); code != 201 {
+		t.Fatalf("创建另一个来源 = %d", code)
+	}
 
 	bad := []map[string]any{
 		{"name": "x", "client": "clash", "endpoint_id": lan.ID, "all_sources": true},

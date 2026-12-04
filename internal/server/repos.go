@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
@@ -17,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
 
+	"github.com/lonelyman0108/ferry/internal/events"
 	"github.com/lonelyman0108/ferry/internal/ghnet"
 	"github.com/lonelyman0108/ferry/internal/source"
 	"github.com/lonelyman0108/ferry/internal/sourcecheck"
@@ -225,81 +227,18 @@ func (s *Server) ensureOfficialRepo(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) refreshRepo(ctx context.Context, repo *store.Repo, force bool) error {
-	client, err := s.githubClient(ctx, 12*time.Second)
-	if err != nil {
-		return err
-	}
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("重定向次数过多")
-		}
-		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-			return errors.New("不允许跳转到非 HTTP(S) 协议")
-		}
-		return nil
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, repo.IndexURL, nil)
-	if err != nil {
-		return err
-	}
-	if !force && repo.ETag != "" && repo.CachedIndex != "" {
-		req.Header.Set("If-None-Match", repo.ETag)
-	}
-
-	now := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		repo.LastFetchedAt = &now
-		repo.LastError = store.TruncateUTF8(fmt.Sprintf("拉取仓库索引失败：%v", err), 512)
-		_ = s.store().DB.WithContext(ctx).Save(repo).Error
-		return errors.New(repo.LastError)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotModified && repo.CachedIndex != "" {
-		repo.LastFetchedAt = &now
-		repo.LastError = ""
-		return s.store().DB.WithContext(ctx).Save(repo).Error
-	}
-	if resp.StatusCode != http.StatusOK {
-		repo.LastFetchedAt = &now
-		repo.LastError = store.TruncateUTF8(fmt.Sprintf("拉取仓库索引失败：HTTP %d", resp.StatusCode), 512)
-		_ = s.store().DB.WithContext(ctx).Save(repo).Error
-		return errors.New(repo.LastError)
-	}
-
-	rawIdx, err := io.ReadAll(io.LimitReader(resp.Body, source.MaxImportBytes+1))
-	if err != nil {
-		repo.LastFetchedAt = &now
-		repo.LastError = store.TruncateUTF8(fmt.Sprintf("读取仓库索引失败：%v", err), 512)
-		_ = s.store().DB.WithContext(ctx).Save(repo).Error
-		return errors.New(repo.LastError)
-	}
-	if len(rawIdx) > source.MaxImportBytes {
-		repo.LastFetchedAt = &now
-		repo.LastError = fmt.Sprintf("仓库索引超过 %d KB", source.MaxImportBytes>>10)
-		_ = s.store().DB.WithContext(ctx).Save(repo).Error
-		return errors.New(repo.LastError)
-	}
-
-	var idx sourcecheck.HubIndex
-	if err := json.Unmarshal(rawIdx, &idx); err != nil || idx.Format != source.EnvelopeFormat {
-		repo.LastFetchedAt = &now
-		repo.LastError = "仓库 index.json 格式无效，须为 format: 1"
-		_ = s.store().DB.WithContext(ctx).Save(repo).Error
-		return errors.New(repo.LastError)
-	}
-
+// refreshRepo 仅拉取轻量的 index.json 并更新缓存，不串行拉取每条来源的 source.json 与图标；
+// 单条来源的详情在预览、导入或对比时按需拉取并回填缓存。返回索引是否有更新以及更新前各条目的版本号。
+func (s *Server) refreshRepo(ctx context.Context, repo *store.Repo, force bool) (changed bool, prevVersions map[string]int, err error) {
+	prevVersions = map[string]int{}
 	prevByKeySHA := map[string]repoCachedItem{}
 	if repo.CachedIndex != "" {
 		var prev repoCachedData
 		if json.Unmarshal([]byte(repo.CachedIndex), &prev) == nil {
 			for _, it := range prev.Items {
+				if it.Key != "" {
+					prevVersions[it.Key] = it.Version
+				}
 				if it.Key != "" && it.SHA256 != "" && it.Source != nil && it.FetchError == "" {
 					prevByKeySHA[it.Key+"@"+strings.ToLower(it.SHA256)] = it
 				}
@@ -307,94 +246,288 @@ func (s *Server) refreshRepo(ctx context.Context, repo *store.Repo, force bool) 
 		}
 	}
 
+	client, err := s.githubClient(ctx, 12*time.Second)
+	if err != nil {
+		return false, prevVersions, err
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, repo.IndexURL, nil)
+	if err != nil {
+		return false, prevVersions, err
+	}
+	if !force && repo.ETag != "" && repo.CachedIndex != "" {
+		req.Header.Set("If-None-Match", repo.ETag)
+	}
+
+	now := s.now()
+	resp, err := client.Do(req)
+	if err != nil {
+		repo.LastFetchedAt = &now
+		repo.LastError = store.TruncateUTF8(fmt.Sprintf("拉取仓库索引失败：%v", err), 512)
+		_ = s.store().DB.WithContext(ctx).Save(repo).Error
+		return false, prevVersions, errors.New(repo.LastError)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified && repo.CachedIndex != "" {
+		repo.LastFetchedAt = &now
+		repo.LastError = ""
+		return false, prevVersions, s.store().DB.WithContext(ctx).Save(repo).Error
+	}
+	if resp.StatusCode != http.StatusOK {
+		repo.LastFetchedAt = &now
+		repo.LastError = store.TruncateUTF8(fmt.Sprintf("拉取仓库索引失败：HTTP %d", resp.StatusCode), 512)
+		_ = s.store().DB.WithContext(ctx).Save(repo).Error
+		return false, prevVersions, errors.New(repo.LastError)
+	}
+
+	rawIdx, err := io.ReadAll(io.LimitReader(resp.Body, source.MaxImportBytes+1))
+	if err != nil {
+		repo.LastFetchedAt = &now
+		repo.LastError = store.TruncateUTF8(fmt.Sprintf("读取仓库索引失败：%v", err), 512)
+		_ = s.store().DB.WithContext(ctx).Save(repo).Error
+		return false, prevVersions, errors.New(repo.LastError)
+	}
+	if len(rawIdx) > source.MaxImportBytes {
+		repo.LastFetchedAt = &now
+		repo.LastError = fmt.Sprintf("仓库索引超过 %d KB", source.MaxImportBytes>>10)
+		_ = s.store().DB.WithContext(ctx).Save(repo).Error
+		return false, prevVersions, errors.New(repo.LastError)
+	}
+
+	var idx sourcecheck.HubIndex
+	if err := json.Unmarshal(rawIdx, &idx); err != nil || idx.Format != source.EnvelopeFormat {
+		repo.LastFetchedAt = &now
+		repo.LastError = "仓库 index.json 格式无效，须为 format: 1"
+		_ = s.store().DB.WithContext(ctx).Save(repo).Error
+		return false, prevVersions, errors.New(repo.LastError)
+	}
+
 	cached := repoCachedData{
 		Items: make([]repoCachedItem, 0, len(idx.Sources)),
 	}
-
 	for _, entry := range idx.Sources {
 		cacheKey := entry.Key + "@" + strings.ToLower(entry.SHA256)
 		if !force {
 			if hit, ok := prevByKeySHA[cacheKey]; ok {
+				hit.HubIndexItem = entry
+				hit.ReadmeURL = buildSourceReadmeURL(repo.URL, repo.IndexURL, entry.Path)
+				if rawURL, rerr := resolveRelativeURL(repo.IndexURL, entry.Path); rerr == nil {
+					hit.RawURL = rawURL
+				}
 				cached.Items = append(cached.Items, hit)
 				continue
 			}
 		}
-
 		ci := repoCachedItem{
 			HubIndexItem: entry,
 			ReadmeURL:    buildSourceReadmeURL(repo.URL, repo.IndexURL, entry.Path),
 		}
-		rawSourceURL, err := resolveRelativeURL(repo.IndexURL, entry.Path)
-		if err != nil {
-			ci.FetchError = fmt.Sprintf("来源路径无效：%v", err)
-			cached.Items = append(cached.Items, ci)
-			continue
+		if strings.HasPrefix(entry.Icon, "data:") {
+			ci.IconData = entry.Icon
 		}
-		ci.RawURL = rawSourceURL
-
-		srcBytes, err := fetchLimitedBytes(ctx, client, rawSourceURL, source.MaxImportBytes)
-		if err != nil {
-			ci.FetchError = fmt.Sprintf("拉取来源定义失败：%v", err)
-			cached.Items = append(cached.Items, ci)
-			continue
+		rawSourceURL, rerr := resolveRelativeURL(repo.IndexURL, entry.Path)
+		if rerr != nil {
+			ci.FetchError = fmt.Sprintf("来源路径无效：%v", rerr)
+		} else {
+			ci.RawURL = rawSourceURL
 		}
-		sum := sha256.Sum256(srcBytes)
-		gotSHA := hex.EncodeToString(sum[:])
-		if entry.SHA256 != "" && !strings.EqualFold(gotSHA, strings.TrimSpace(entry.SHA256)) {
-			ci.FetchError = "source.json 的 SHA-256 摘要与 index.json 不一致"
-			cached.Items = append(cached.Items, ci)
-			continue
-		}
-
-		env, err := source.DecodeSingleEnvelope(srcBytes)
-		if err != nil {
-			ci.FetchError = fmt.Sprintf("解析来源定义失败：%v", err)
-			cached.Items = append(cached.Items, ci)
-			continue
-		}
-		if err := env.Source.Validate(); err != nil {
-			ci.FetchError = err.Error()
-			cached.Items = append(cached.Items, ci)
-			continue
-		}
-
-		iconData := env.Source.Icon
-		if iconData == "" && entry.Icon != "" {
-			if strings.HasPrefix(entry.Icon, "data:") {
-				iconData = entry.Icon
-			} else if iconURL, err := resolveRelativeURL(repo.IndexURL, entry.Icon); err == nil {
-				if mime, ok := source.IconMIMEByExt(path.Ext(entry.Icon)); ok {
-					if iconBytes, err := fetchLimitedBytes(ctx, client, iconURL, source.MaxIconBytes); err == nil {
-						if encoded, err := source.EncodeIconBytes(mime, iconBytes); err == nil {
-							iconData = encoded
-						}
-					}
-				}
-			}
-		}
-		if iconData != "" {
-			env.Source.Icon = iconData
-			ci.IconData = iconData
-		}
-
-		rep := sourcecheck.Check(env.Source)
-		ci.Source = &env.Source
-		ci.Violations = rep.Violations
-		ci.Warnings = rep.Warnings
-		ci.Hosts = rep.Hosts
-		ci.ProbeHost = rep.ProbeHost
 		cached.Items = append(cached.Items, ci)
 	}
 
 	encodedCache, err := json.Marshal(cached)
 	if err != nil {
-		return err
+		return false, prevVersions, err
 	}
 	repo.CachedIndex = string(encodedCache)
 	repo.ETag = strings.TrimSpace(resp.Header.Get("ETag"))
 	repo.LastFetchedAt = &now
 	repo.LastError = ""
-	return s.store().DB.WithContext(ctx).Save(repo).Error
+	if err := s.store().DB.WithContext(ctx).Save(repo).Error; err != nil {
+		return false, prevVersions, err
+	}
+	return true, prevVersions, nil
+}
+
+// fetchRepoItem 按需拉取仓库中单条来源的 source.json 与图标，校验摘要与规则后写回缓存。
+func (s *Server) fetchRepoItem(ctx context.Context, repo *store.Repo, key string, force bool) (repoCachedItem, bool, error) {
+	if repo.CachedIndex == "" {
+		return repoCachedItem{}, false, nil
+	}
+	var cached repoCachedData
+	if err := json.Unmarshal([]byte(repo.CachedIndex), &cached); err != nil {
+		return repoCachedItem{}, false, nil
+	}
+	idx := -1
+	for i := range cached.Items {
+		if cached.Items[i].Key == key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return repoCachedItem{}, false, nil
+	}
+	ci := cached.Items[idx]
+	if !force && ci.Source != nil && ci.FetchError == "" {
+		return ci, true, nil
+	}
+
+	ci.FetchError = ""
+	ci.Source = nil
+	ci.Violations = nil
+	ci.Warnings = nil
+	ci.Hosts = nil
+	ci.ProbeHost = ""
+
+	rawSourceURL := ci.RawURL
+	if rawSourceURL == "" {
+		resolved, err := resolveRelativeURL(repo.IndexURL, ci.Path)
+		if err != nil {
+			ci.FetchError = fmt.Sprintf("来源路径无效：%v", err)
+			cached.Items[idx] = ci
+			s.saveRepoCache(ctx, repo, cached)
+			return ci, true, nil
+		}
+		rawSourceURL = resolved
+		ci.RawURL = rawSourceURL
+	}
+
+	client, err := s.githubClient(ctx, 12*time.Second)
+	if err != nil {
+		return repoCachedItem{}, true, err
+	}
+	srcBytes, err := fetchLimitedBytes(ctx, client, rawSourceURL, source.MaxImportBytes)
+	if err != nil {
+		ci.FetchError = fmt.Sprintf("拉取来源定义失败：%v", err)
+		cached.Items[idx] = ci
+		s.saveRepoCache(ctx, repo, cached)
+		return ci, true, nil
+	}
+	sum := sha256.Sum256(srcBytes)
+	gotSHA := hex.EncodeToString(sum[:])
+	if ci.SHA256 != "" && !strings.EqualFold(gotSHA, strings.TrimSpace(ci.SHA256)) {
+		ci.FetchError = "source.json 的 SHA-256 摘要与 index.json 不一致"
+		cached.Items[idx] = ci
+		s.saveRepoCache(ctx, repo, cached)
+		return ci, true, nil
+	}
+
+	env, err := source.DecodeSingleEnvelope(srcBytes)
+	if err != nil {
+		ci.FetchError = fmt.Sprintf("解析来源定义失败：%v", err)
+		cached.Items[idx] = ci
+		s.saveRepoCache(ctx, repo, cached)
+		return ci, true, nil
+	}
+	if err := env.Source.Validate(); err != nil {
+		ci.FetchError = err.Error()
+		cached.Items[idx] = ci
+		s.saveRepoCache(ctx, repo, cached)
+		return ci, true, nil
+	}
+
+	iconData := env.Source.Icon
+	if iconData == "" && ci.Icon != "" {
+		if strings.HasPrefix(ci.Icon, "data:") {
+			iconData = ci.Icon
+		} else if iconURL, err := resolveRelativeURL(repo.IndexURL, ci.Icon); err == nil {
+			if mime, ok := source.IconMIMEByExt(path.Ext(ci.Icon)); ok {
+				if iconBytes, err := fetchLimitedBytes(ctx, client, iconURL, source.MaxIconBytes); err == nil {
+					if encoded, err := source.EncodeIconBytes(mime, iconBytes); err == nil {
+						iconData = encoded
+					}
+				}
+			}
+		}
+	}
+	if iconData != "" {
+		env.Source.Icon = iconData
+		ci.IconData = iconData
+	}
+
+	rep := sourcecheck.Check(env.Source)
+	ci.Source = &env.Source
+	ci.Violations = rep.Violations
+	ci.Warnings = rep.Warnings
+	ci.Hosts = rep.Hosts
+	ci.ProbeHost = rep.ProbeHost
+	cached.Items[idx] = ci
+	s.saveRepoCache(ctx, repo, cached)
+	return ci, true, nil
+}
+
+func (s *Server) saveRepoCache(ctx context.Context, repo *store.Repo, cached repoCachedData) {
+	if encoded, err := json.Marshal(cached); err == nil {
+		repo.CachedIndex = string(encoded)
+		_ = s.store().DB.WithContext(ctx).Model(&store.Repo{}).Where("id = ?", repo.ID).Update("cached_index", repo.CachedIndex).Error
+	}
+}
+
+// checkRepoUpdates 低频检查已启用仓库的 index.json 更新（基于 ETag）；
+// 发现已导入来源有更高版本时仅发布 repo.update_available 事件，绝不自动覆盖本地来源。
+func (s *Server) checkRepoUpdates(ctx context.Context) error {
+	db := s.store().DB.WithContext(ctx)
+	var repos []store.Repo
+	if err := db.Where("enabled = ?", true).Order("id").Find(&repos).Error; err != nil {
+		return err
+	}
+	if len(repos) == 0 {
+		return nil
+	}
+	var imported []store.Source
+	if err := db.Select([]string{"id", "key", "name", "origin_repo_id", "origin_version"}).
+		Where("origin_repo_id IS NOT NULL").Find(&imported).Error; err != nil {
+		return err
+	}
+	byRepo := map[uint][]store.Source{}
+	for _, src := range imported {
+		if src.OriginRepoID != nil {
+			byRepo[*src.OriginRepoID] = append(byRepo[*src.OriginRepoID], src)
+		}
+	}
+
+	for i := range repos {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		repo := &repos[i]
+		changed, prevVersions, err := s.refreshRepo(ctx, repo, false)
+		if err != nil {
+			slog.Warn("后台检查仓库索引失败", "repo", repo.Name, "err", err)
+			continue
+		}
+		if !changed || len(byRepo[repo.ID]) == 0 {
+			continue
+		}
+		var cached repoCachedData
+		if json.Unmarshal([]byte(repo.CachedIndex), &cached) != nil {
+			continue
+		}
+		newVersions := make(map[string]int, len(cached.Items))
+		for _, it := range cached.Items {
+			newVersions[it.Key] = it.Version
+		}
+		now := s.now()
+		for _, src := range byRepo[repo.ID] {
+			newVer := newVersions[src.Key]
+			if newVer > src.OriginVersion && newVer > prevVersions[src.Key] {
+				s.Bus.Publish(events.Event{
+					Type:       events.RepoUpdateAvailable,
+					At:         now,
+					SourceID:   src.ID,
+					SourceKey:  src.Key,
+					SourceName: src.Name,
+					Subject:    repo.Name,
+					Detail:     fmt.Sprintf("来源仓库「%s」中的「%s」有新版本可用（%d → %d）", repo.Name, src.Name, src.OriginVersion, newVer),
+				})
+			}
+		}
+	}
+	return nil
 }
 
 func fetchLimitedBytes(ctx context.Context, client *http.Client, targetURL string, maxBytes int) ([]byte, error) {
@@ -422,6 +555,57 @@ func fetchLimitedBytes(ctx context.Context, client *http.Client, targetURL strin
 	return data, nil
 }
 
+func buildRepoItemView(repo store.Repo, ci repoCachedItem, localByKey map[string]store.Source) repoItemView {
+	iv := repoItemView{
+		Key:         ci.Key,
+		Name:        ci.Name,
+		Description: ci.Description,
+		Icon:        ci.IconData,
+		Version:     ci.Version,
+		Author:      ci.Author,
+		Homepage:    ci.Homepage,
+		Tags:        ci.Tags,
+		Path:        ci.Path,
+		SHA256:      ci.SHA256,
+		ReadmeURL:   ci.ReadmeURL,
+		RawURL:      ci.RawURL,
+		Source:      ci.Source,
+		Violations:  ci.Violations,
+		Warnings:    ci.Warnings,
+		Hosts:       ci.Hosts,
+		ProbeHost:   ci.ProbeHost,
+		FetchError:  ci.FetchError,
+		Status:      "not_imported",
+	}
+	if local, ok := localByKey[ci.Key]; ok {
+		localDoc := source.FromModel(local)
+		localHash := source.HashDoc(localDoc)
+		iv.ExistingID = local.ID
+		iv.LocalVersion = local.OriginVersion
+		iv.LocalModified = local.OriginHash != "" && localHash != local.OriginHash
+
+		fromThisRepo := local.OriginRepoID != nil && *local.OriginRepoID == repo.ID
+		var hasNewerVersion bool
+		if ci.Source != nil {
+			remoteDiffers := source.HashDoc(*ci.Source) != localHash
+			hasNewerVersion = ci.Version > local.OriginVersion && remoteDiffers
+		} else {
+			hasNewerVersion = ci.Version > local.OriginVersion && (fromThisRepo || local.OriginVersion > 0)
+		}
+		switch {
+		case hasNewerVersion:
+			iv.Status = "update_available"
+			iv.LocalSource = &localDoc
+		case iv.LocalModified:
+			iv.Status = "local_modified"
+			iv.LocalSource = &localDoc
+		default:
+			iv.Status = "imported"
+		}
+	}
+	return iv
+}
+
 func (s *Server) buildRepoView(repo store.Repo, localByKey map[string]store.Source) repoView {
 	u, _ := url.Parse(repo.IndexURL)
 	gh := u != nil && ghnet.IsGitHubHost(u.Hostname())
@@ -445,50 +629,46 @@ func (s *Server) buildRepoView(repo store.Repo, localByKey map[string]store.Sour
 		return v
 	}
 	for _, ci := range cached.Items {
-		iv := repoItemView{
-			Key:         ci.Key,
-			Name:        ci.Name,
-			Description: ci.Description,
-			Icon:        ci.IconData,
-			Version:     ci.Version,
-			Author:      ci.Author,
-			Homepage:    ci.Homepage,
-			Tags:        ci.Tags,
-			Path:        ci.Path,
-			SHA256:      ci.SHA256,
-			ReadmeURL:   ci.ReadmeURL,
-			RawURL:      ci.RawURL,
-			Source:      ci.Source,
-			Violations:  ci.Violations,
-			Warnings:    ci.Warnings,
-			Hosts:       ci.Hosts,
-			ProbeHost:   ci.ProbeHost,
-			FetchError:  ci.FetchError,
-			Status:      "not_imported",
-		}
-		if local, ok := localByKey[ci.Key]; ok {
-			localDoc := source.FromModel(local)
-			localHash := source.HashDoc(localDoc)
-			iv.ExistingID = local.ID
-			iv.LocalVersion = local.OriginVersion
-			iv.LocalModified = local.OriginHash != "" && localHash != local.OriginHash
-
-			remoteDiffers := ci.Source != nil && source.HashDoc(*ci.Source) != localHash
-			hasNewerVersion := ci.Version > local.OriginVersion && (remoteDiffers || local.OriginVersion == 0 && remoteDiffers)
-			switch {
-			case hasNewerVersion:
-				iv.Status = "update_available"
-				iv.LocalSource = &localDoc
-			case iv.LocalModified:
-				iv.Status = "local_modified"
-				iv.LocalSource = &localDoc
-			default:
-				iv.Status = "imported"
-			}
-		}
-		v.Items = append(v.Items, iv)
+		v.Items = append(v.Items, buildRepoItemView(repo, ci, localByKey))
 	}
 	return v
+}
+
+func (s *Server) handleGetRepoItem(w http.ResponseWriter, r *http.Request) {
+	id, ok := idParam(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "ID 不合法")
+		return
+	}
+	key := strings.TrimSpace(chi.URLParam(r, "key"))
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "来源标识不能为空")
+		return
+	}
+	db := s.store().DB.WithContext(r.Context())
+	var repo store.Repo
+	if err := db.First(&repo, id).Error; err != nil {
+		s.writeFindError(w, r, err, "仓库不存在")
+		return
+	}
+	if repo.CachedIndex == "" && repo.Enabled {
+		_, _, _ = s.refreshRepo(r.Context(), &repo, false)
+	}
+	force := r.URL.Query().Get("refresh") == "1"
+	ci, found, err := s.fetchRepoItem(r.Context(), &repo, key, force)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "仓库中不存在该来源")
+		return
+	}
+	localByKey := map[string]store.Source{}
+	if local, err := source.LoadByKey(r.Context(), s.store().DB, key); err == nil {
+		localByKey[local.Key] = local
+	}
+	writeJSON(w, http.StatusOK, buildRepoItemView(repo, ci, localByKey))
 }
 
 func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
@@ -506,7 +686,7 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 	forceRefresh := r.URL.Query().Get("refresh") == "1"
 	for i := range repos {
 		if repos[i].Enabled && (forceRefresh || repos[i].LastFetchedAt == nil) {
-			_ = s.refreshRepo(r.Context(), &repos[i], forceRefresh)
+			_, _, _ = s.refreshRepo(r.Context(), &repos[i], forceRefresh)
 		}
 	}
 
@@ -564,7 +744,7 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if repo.Enabled {
-		_ = s.refreshRepo(r.Context(), &repo, true)
+		_, _, _ = s.refreshRepo(r.Context(), &repo, true)
 	}
 	s.audit(r, identityFrom(r.Context()).actor(), "repo.create", "repo:"+repo.Name, repo.URL)
 
@@ -577,8 +757,9 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateRepo(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(w, r, "id")
+	id, ok := idParam(r)
 	if !ok {
+		writeError(w, http.StatusBadRequest, "ID 不合法")
 		return
 	}
 	var in repoInput
@@ -633,7 +814,7 @@ func (s *Server) handleUpdateRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if repo.Enabled && (urlChanged || repo.LastFetchedAt == nil) {
-		_ = s.refreshRepo(r.Context(), &repo, true)
+		_, _, _ = s.refreshRepo(r.Context(), &repo, true)
 	}
 	s.audit(r, identityFrom(r.Context()).actor(), "repo.update", "repo:"+repo.Name, fmt.Sprintf("enabled=%v", repo.Enabled))
 
@@ -646,8 +827,9 @@ func (s *Server) handleUpdateRepo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteRepo(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(w, r, "id")
+	id, ok := idParam(r)
 	if !ok {
+		writeError(w, http.StatusBadRequest, "ID 不合法")
 		return
 	}
 	db := s.store().DB.WithContext(r.Context())
@@ -673,12 +855,13 @@ func (s *Server) handleDeleteRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, identityFrom(r.Context()).actor(), "repo.delete", "repo:"+repo.Name, repo.URL)
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleRefreshRepo(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(w, r, "id")
+	id, ok := idParam(r)
 	if !ok {
+		writeError(w, http.StatusBadRequest, "ID 不合法")
 		return
 	}
 	db := s.store().DB.WithContext(r.Context())
@@ -691,7 +874,7 @@ func (s *Server) handleRefreshRepo(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	_ = s.refreshRepo(r.Context(), &repo, true)
+	_, _, _ = s.refreshRepo(r.Context(), &repo, true)
 
 	localSources, _ := source.LoadAll(r.Context(), s.store().DB)
 	localByKey := map[string]store.Source{}
@@ -699,14 +882,4 @@ func (s *Server) handleRefreshRepo(w http.ResponseWriter, r *http.Request) {
 		localByKey[src.Key] = src
 	}
 	writeJSON(w, http.StatusOK, s.buildRepoView(repo, localByKey))
-}
-
-func parseID(w http.ResponseWriter, r *http.Request, param string) (uint, bool) {
-	raw := chi.URLParam(r, param)
-	var id uint
-	if _, err := fmt.Sscanf(raw, "%d", &id); err != nil || id == 0 {
-		writeError(w, http.StatusBadRequest, "无效的 ID")
-		return 0, false
-	}
-	return id, true
 }

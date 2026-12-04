@@ -140,6 +140,42 @@
       "ok": true, "value": "x y"
     },
     {
+      "name": "表单正文其他键含未编码分号时仍能提取目标键",
+      "request": {"method": "POST", "url": "https://a.example.com/", "body": "extra=foo;bar&token=abc_123"},
+      "field": {"in": "body_form", "path": "token"},
+      "ok": true, "value": "abc_123"
+    },
+    {
+      "name": "表单正文目标值含未编码分号时保留原值",
+      "request": {"method": "POST", "url": "https://a.example.com/", "body": "a=1&cookie_val=alpha=x;beta=y&b=2"},
+      "field": {"in": "body_form", "path": "cookie_val"},
+      "ok": true, "value": "alpha=x;beta=y"
+    },
+    {
+      "name": "表单正文其他键含非法百分号编码时不影响目标键",
+      "request": {"method": "POST", "url": "https://a.example.com/", "body": "broken=%ZZ&token=ok%2Bval&tail=%2"},
+      "field": {"in": "body_form", "path": "token"},
+      "ok": true, "value": "ok+val"
+    },
+    {
+      "name": "Cookie 同行存在缺少等号的异常项时仍能提取目标值",
+      "request": {"method": "GET", "url": "https://api.m.jd.com/", "headers": {"Cookie": "invalid_flag; bad name=1; pt_key=\"quoted_ok\"; "}},
+      "field": {"in": "cookie", "path": "pt_key"},
+      "ok": true, "value": "quoted_ok"
+    },
+    {
+      "name": "Cookie 同行存在含空格的异常值时仍能提取目标值",
+      "request": {"method": "GET", "url": "https://api.m.jd.com/", "headers": {"Cookie": "note=hello world; sid=tok_987"}},
+      "field": {"in": "cookie", "path": "sid"},
+      "ok": true, "value": "tok_987"
+    },
+    {
+      "name": "JSON 超大整数保留原始精度",
+      "request": {"method": "POST", "url": "https://a.example.com/", "body": "{\"account\":{\"uid\":9007199254740993123,\"name\":\"demo\"}}"},
+      "field": {"in": "body_json", "path": "account.uid"},
+      "ok": true, "value": "9007199254740993123"
+    },
+    {
       "name": "正则作用于 URL，取第一个捕获组",
       "request": {"method": "GET", "url": "https://a.example.com/u/12345/home"},
       "field": {"in": "regex", "path": "/u/(\\d+)/", "regex_on": "url"},

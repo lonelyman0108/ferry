@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -56,6 +57,46 @@ type Service struct {
 	Now func() time.Time
 	// HTTP 用于主动探测；为 nil 时用默认客户端。
 	HTTP *http.Client
+
+	wakeMu  sync.Mutex
+	wakeCh  chan struct{}
+	extWake chan<- struct{}
+}
+
+// Wake 返回在有批次可立即处理时触发的非阻塞唤醒通道。
+func (s *Service) Wake() <-chan struct{} {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if s.wakeCh == nil {
+		s.wakeCh = make(chan struct{}, 1)
+	}
+	return s.wakeCh
+}
+
+// SetWake 注册外部唤醒通道，有批次可立即处理时做非阻塞发送。
+func (s *Service) SetWake(ch chan<- struct{}) {
+	s.wakeMu.Lock()
+	s.extWake = ch
+	s.wakeMu.Unlock()
+}
+
+func (s *Service) notifyWake() {
+	s.wakeMu.Lock()
+	ch := s.wakeCh
+	ext := s.extWake
+	s.wakeMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	if ext != nil {
+		select {
+		case ext <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // SyncInput 是一次回传的内容，格式见计划「回传协议」。
@@ -366,17 +407,30 @@ func (s *Service) Sync(ctx context.Context, sub store.Subscription, in SyncInput
 	switch {
 	case created > 0:
 		res.Result = ResultAccepted
-		res.Message = fmt.Sprintf("收到 %d 个新值", created)
 		complete, err := s.batchComplete(ctx, src, batchID, arrived)
 		if err != nil {
 			return SyncResult{}, err
 		}
-		if src.MergeWindowSec == 0 || complete {
+		ready := src.MergeWindowSec == 0 || complete
+		switch {
+		case ready && doc.Probe != nil:
+			// 配置了有效性检测时不阻塞同步请求，缩短窗口截止时间并立即唤醒后台执行检测。
+			if src.MergeWindowSec > 0 {
+				if err := s.DB.WithContext(ctx).Model(&store.Batch{}).
+					Where("id = ? AND status = ?", batchID, store.BatchCollecting).
+					Update("closes_at", now).Error; err != nil {
+					return SyncResult{}, err
+				}
+			}
+			s.notifyWake()
+			res.Message = fmt.Sprintf("已接收 %d 个字段，正在检测有效性", created)
+		case ready:
+			res.Message = fmt.Sprintf("收到 %d 个新值", created)
 			if _, err := s.processBatch(ctx, batchID); err != nil {
 				return SyncResult{}, err
 			}
-		} else {
-			res.Message += "，" + humanDuration(src.MergeWindowSec) + "后生效"
+		default:
+			res.Message = fmt.Sprintf("收到 %d 个新值，%s后生效", created, humanDuration(src.MergeWindowSec))
 		}
 		if src.ReviewMode == source.ReviewManual {
 			res.Message += "（待审核）"
@@ -677,14 +731,19 @@ func (s *Service) ProcessDue(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// Run 每隔 interval 处理一次到期批次，直到 ctx 结束。
+// Run 每隔 interval 或收到即时唤醒信号时处理到期批次，直到 ctx 结束。
 func (s *Service) Run(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	wake := s.Wake()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
+			if _, err := s.ProcessDue(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("处理回传批次失败", "err", err)
+			}
 		case <-t.C:
 			if _, err := s.ProcessDue(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Error("处理回传批次失败", "err", err)
@@ -767,6 +826,9 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 			verdict.reject, verdict.reason = true, store.TruncateUTF8(r.Detail, 255)
 		case r.Identity != "":
 			identityKey = store.TruncateUTF8(r.Identity, 255)
+			verdict.passed, verdict.detail = true, store.TruncateUTF8(r.Detail, 255)
+		default:
+			verdict.passed, verdict.detail = true, store.TruncateUTF8(r.Detail, 255)
 		}
 	}
 
@@ -850,6 +912,27 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 				updated, updatedIDs = append(updated, key), append(updatedIDs, v.ID)
 			}
 		}
+		if len(updated) > 0 {
+			var probeUpdates map[string]any
+			if verdict.passed {
+				probeUpdates = map[string]any{
+					"probe_status":     store.ProbeStatusValid,
+					"probe_checked_at": now,
+					"probe_message":    verdict.detail,
+				}
+			} else if ident.ProbeStatus != "" {
+				probeUpdates = map[string]any{
+					"probe_status":     "",
+					"probe_checked_at": nil,
+					"probe_message":    "",
+				}
+			}
+			if probeUpdates != nil {
+				if err := tx.Model(&store.Identity{}).Where("id = ?", ident.ID).Updates(probeUpdates).Error; err != nil {
+					return err
+				}
+			}
+		}
 		base := events.Event{At: now, SourceID: src.ID, SourceKey: src.Key, SourceName: src.Name, IdentityID: ident.ID, IdentityKey: ident.Key}
 		for _, g := range []struct {
 			typ    string
@@ -875,8 +958,8 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 }
 
 type probeVerdict struct {
-	reject, review bool
-	reason         string
+	reject, review, passed bool
+	reason, detail         string
 }
 
 // mergedValues 返回探测用的完整取值：身份已有的当前值，被这批待处理的新值覆盖。

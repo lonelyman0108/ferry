@@ -227,11 +227,15 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// 已经由配置文件或环境变量给出主密钥时沿用它，不再生成，也不在响应里返回。
+		s.mu.RLock()
+		baseCfg := s.cfg
+		s.mu.RUnlock()
 		newCfg = &config.Config{
-			Listen:    s.cfg.Listen,
-			Database:  s.resolve(*in.Database),
-			MasterKey: s.cfg.MasterKey,
-			Sources:   s.cfg.Sources,
+			Listen:         baseCfg.Listen,
+			Database:       s.resolve(*in.Database),
+			MasterKey:      baseCfg.MasterKey,
+			TrustedProxies: append([]string(nil), baseCfg.TrustedProxies...),
+			Sources:        baseCfg.Sources,
 		}
 		generated := newCfg.MasterKey == ""
 		if generated {
@@ -251,6 +255,18 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "连接数据库失败："+err.Error())
 			return
 		}
+		// 写入配置文件与切换运行时连接前，先校验目标库尚未存在管理员，避免 409 冲突时覆写磁盘配置与主密钥。
+		var existingUsers int64
+		if err := st.DB.WithContext(r.Context()).Model(&store.User{}).Count(&existingUsers).Error; err != nil {
+			_ = st.Close()
+			s.internalError(w, r, err)
+			return
+		}
+		if existingUsers > 0 {
+			_ = st.Close()
+			writeError(w, http.StatusConflict, "目标数据库已完成初始化，请勿重复初始化")
+			return
+		}
 		// 先落盘配置、再建管理员：建管理员失败时，状态退回“有配置、缺管理员”，
 		// 重新提交向导即可，不会出现库里有管理员却没有配置文件的情况。
 		if err := newCfg.Save(s.configPath); err != nil {
@@ -262,6 +278,11 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		newCfg.Sources.DSN = config.Source{From: config.SourceFile}
 		s.mu.Lock()
 		s.cfg, s.st, s.ownsStore = newCfg, st, true
+		s.cachedBox = nil
+		s.ingestSvc = nil
+		s.pushSvc = nil
+		s.notifySvc = nil
+		s.trustedProxies = parseTrustedProxies(newCfg.TrustedProxies)
 		s.mu.Unlock()
 		if generated {
 			result.MasterKey = newCfg.MasterKey
@@ -273,6 +294,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := s.now()
+	var createdUser store.User
 	err = st.DB.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 		var n int64
 		if err := tx.Model(&store.User{}).Count(&n).Error; err != nil {
@@ -285,6 +307,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		if err := tx.Create(&u).Error; err != nil {
 			return err
 		}
+		createdUser = u
 		if err := tx.Save(&store.Setting{Key: "setup.completed_at", Value: now.UTC().Format(time.RFC3339)}).Error; err != nil {
 			return err
 		}
@@ -294,7 +317,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		return tx.Create(&store.AuditLog{
-			Actor: actorUser(u.ID), Action: "setup.complete", Target: "user:" + u.Username, IP: clientIP(r), At: now,
+			Actor: actorUser(u.ID), Action: "setup.complete", Target: "user:" + u.Username, IP: s.clientIP(r), At: now,
 		}).Error
 	})
 	if errors.Is(err, errAlreadyInitialized) {
@@ -309,6 +332,13 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.setupToken = ""
 	s.mu.Unlock()
+	s.ready.Store(true)
+
+	// 初始化完成后自动签发管理员会话 Cookie，避免再次手动登录。
+	if err := s.issueSession(w, r, st.DB.WithContext(r.Context()), createdUser.ID, now); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, result)
 }
 

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -283,5 +285,257 @@ func TestSkipAndStuck(t *testing.T) {
 	e.db.DB.Last(&last)
 	if last.Status != store.PushSkipped || last.LastError != "来源未配置输出变量" {
 		t.Errorf("来源没有输出变量时应跳过并说明：%+v", last)
+	}
+}
+
+type blockingAdapter struct {
+	onUpsert func(ctx context.Context, p dest.Push) error
+}
+
+func (b *blockingAdapter) Upsert(ctx context.Context, p dest.Push) error { return b.onUpsert(ctx, p) }
+func (b *blockingAdapter) Test(context.Context) error                    { return nil }
+
+func TestBindingMutexSerializesConcurrentPushes(t *testing.T) {
+	e := newEnv(t, ninebot(t))
+	b := e.bind(store.ModePerIdentity, "{}")
+	e.sync(map[string]string{"device_id": "DEV-1"})
+
+	var active atomic.Int32
+	var maxConcurrent atomic.Int32
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	e.push.Adapter = func(store.Destination) (dest.Adapter, error) {
+		return &blockingAdapter{onUpsert: func(_ context.Context, _ dest.Push) error {
+			cur := active.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer active.Add(-1)
+			if calls.Add(1) == 1 {
+				entered <- struct{}{}
+				<-release
+			}
+			return nil
+		}}, nil
+	}
+
+	var firstJob store.PushJob
+	e.db.DB.First(&firstJob)
+	ident := uint(1)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := e.push.Run(context.Background(), firstJob.ID); err != nil {
+			t.Errorf("Worker Run 失败：%v", err)
+		}
+	}()
+
+	<-entered
+
+	// Worker 持有该 binding_id 的互斥锁期间发起手动推送，必须排队等待而不能并发进入 Upsert。
+	manualDone := make(chan store.PushJob, 1)
+	go func() {
+		job, err := e.push.PushNow(context.Background(), b, &ident, "manual")
+		if err != nil {
+			t.Errorf("PushNow 失败：%v", err)
+		}
+		manualDone <- job
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatalf("同一 binding_id 并发推送未互斥：已进入 Upsert %d 次", calls.Load())
+	}
+
+	close(release)
+	wg.Wait()
+	manualJob := <-manualDone
+	if manualJob.Status != store.PushSuccess {
+		t.Errorf("手动推送最终状态 = %+v，期望 success", manualJob)
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Errorf("同一 binding_id 最大并发数 = %d，期望 1", maxConcurrent.Load())
+	}
+}
+
+func TestProcessDueRunsDifferentDestinationsConcurrently(t *testing.T) {
+	e := newEnv(t, ninebot(t))
+	dSlow := store.Destination{Name: "slow-dest", Kind: dest.KindQinglong, Config: "x", Enabled: true}
+	dFast := store.Destination{Name: "fast-dest", Kind: dest.KindWebhook, Config: "x", Enabled: true}
+	e.db.DB.Create(&dSlow)
+	e.db.DB.Create(&dFast)
+	e.db.DB.Create(&store.Binding{SourceID: 1, DestinationID: dSlow.ID, Mode: store.ModePerIdentity, Rename: "{}", Enabled: true})
+	e.db.DB.Create(&store.Binding{SourceID: 1, DestinationID: dFast.ID, Mode: store.ModePerIdentity, Rename: "{}", Enabled: true})
+
+	slowEntered := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	fastDone := make(chan struct{})
+
+	e.push.Adapter = func(d store.Destination) (dest.Adapter, error) {
+		if d.ID == dSlow.ID {
+			return &blockingAdapter{onUpsert: func(_ context.Context, _ dest.Push) error {
+				close(slowEntered)
+				<-releaseSlow
+				return nil
+			}}, nil
+		}
+		return &blockingAdapter{onUpsert: func(_ context.Context, _ dest.Push) error {
+			close(fastDone)
+			return nil
+		}}, nil
+	}
+
+	e.sync(map[string]string{"device_id": "DEV-1"})
+
+	done := make(chan int, 1)
+	go func() {
+		n, err := e.push.ProcessDue(context.Background())
+		if err != nil {
+			t.Errorf("ProcessDue 失败：%v", err)
+		}
+		done <- n
+	}()
+
+	select {
+	case <-slowEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待慢目的地进入 Upsert 超时")
+	}
+	// 慢目的地阻塞期间，快目的地必须不受阻塞地完成。
+	select {
+	case <-fastDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("快目的地被慢目的地阻塞")
+	}
+	close(releaseSlow)
+	if n := <-done; n != 2 {
+		t.Errorf("执行任务数 = %d，期望 2", n)
+	}
+}
+
+func TestEnqueueResetsRetryAndWakes(t *testing.T) {
+	e := newEnv(t, ninebot(t))
+	b := e.bind(store.ModePerIdentity, "{}")
+	e.adapter.fail = errors.New("临时网络错误")
+	wake := e.push.Wake()
+
+	e.sync(map[string]string{"device_id": "DEV-1"})
+	select {
+	case <-wake:
+	default:
+		t.Fatal("首次入队应触发 Wake 通道")
+	}
+
+	// 失败两次后进入退避等待。
+	e.run()
+	e.now = e.now.Add(RetryBase)
+	e.run()
+
+	var job store.PushJob
+	e.db.DB.First(&job)
+	if job.Status != store.PushQueued || job.Attempts != 2 || !job.NextAttemptAt.After(e.now) {
+		t.Fatalf("两次失败后状态不对：%+v", job)
+	}
+
+	// 复用已有排队任务时，应重置 Attempts = 0、NextAttemptAt = now 并再次唤醒。
+	ident := uint(1)
+	reused, err := e.push.Enqueue(context.Background(), b, &ident, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused.ID != job.ID || reused.Attempts != 0 || !reused.NextAttemptAt.Equal(e.now) {
+		t.Errorf("复用排队任务未重置计数或执行时间：%+v", reused)
+	}
+	select {
+	case <-wake:
+	default:
+		t.Error("复用排队任务时也应触发 Wake 通道")
+	}
+}
+
+func TestPermanentMissingConfigFailsImmediately(t *testing.T) {
+	e := newEnv(t, ninebot(t))
+	b := e.bind(store.ModePerIdentity, "{}")
+	e.sync(map[string]string{"device_id": "DEV-1"})
+
+	// 删除目的地后执行任务，应一次直接标为 failed，不再重试 5 次。
+	if err := e.db.DB.Delete(&store.Destination{}, b.DestinationID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if n := e.run(); n != 1 {
+		t.Fatalf("执行数 = %d，期望 1", n)
+	}
+	var job store.PushJob
+	e.db.DB.First(&job)
+	if job.Status != store.PushFailed || job.Attempts != 1 || !strings.Contains(job.LastError, "目的地不存在") {
+		t.Errorf("目的地已删除时应立即失败不重试：%+v", job)
+	}
+}
+
+func TestRenderErrorIsRecorded(t *testing.T) {
+	d := ninebot(t)
+	d.Fields[1].MaxLen = 0
+	e := newEnv(t, d)
+	e.bind(store.ModePerIdentity, "{}")
+	// 只保留依赖 authorization 的输出变量，而只回传 device_id，验证记录真实模板渲染错误。
+	e.db.DB.Where("name = ?", "NINEBOT_DEVICE_ID").Delete(&store.Output{})
+	e.sync(map[string]string{"device_id": "DEV-1"})
+	e.run()
+	var skipped store.PushJob
+	e.db.DB.Last(&skipped)
+	if skipped.Status != store.PushSkipped || !strings.Contains(skipped.LastError, "map has no entry for key") {
+		t.Errorf("缺字段跳过应记录真实模板渲染错误：%+v", skipped)
+	}
+
+	// 输出模板渲染结果超过 64KB 上限时，应返回真实渲染错误而非吞掉为跳过。
+	bigVal := strings.Repeat("A", 10000)
+	e.db.DB.Model(&store.Output{}).Where("name = ?", "NINEBOT_AUTHORIZATION").
+		Update("template", strings.Repeat("{{.device_id}}", 7))
+	e.sync(map[string]string{"device_id": bigVal})
+	e.run()
+	var failedRender store.PushJob
+	e.db.DB.Last(&failedRender)
+	if failedRender.Status == store.PushSkipped || !strings.Contains(failedRender.LastError, "渲染结果超过") {
+		t.Errorf("模板渲染超长应记录真实渲染错误：%+v", failedRender)
+	}
+}
+
+func TestCleanupPushJobs(t *testing.T) {
+	e := newEnv(t, ninebot(t))
+	b := e.bind(store.ModePerIdentity, "{}")
+	oldTime := e.now.AddDate(0, 0, -100)
+	recentTime := e.now.AddDate(0, 0, -10)
+
+	// 插入 10 条超期终态记录、1 条近期终态记录、以及排队中和运行中各 1 条。
+	for i := 0; i < 10; i++ {
+		st := store.PushSuccess
+		if i%3 == 1 {
+			st = store.PushFailed
+		} else if i%3 == 2 {
+			st = store.PushSkipped
+		}
+		ts := oldTime.Add(time.Duration(i) * time.Minute)
+		e.db.DB.Create(&store.PushJob{BindingID: b.ID, Status: st, NextAttemptAt: ts, Trigger: "auto", CreatedAt: ts})
+	}
+	e.db.DB.Create(&store.PushJob{BindingID: b.ID, Status: store.PushSuccess, NextAttemptAt: recentTime, Trigger: "auto", CreatedAt: recentTime})
+	e.db.DB.Create(&store.PushJob{BindingID: b.ID, Status: store.PushQueued, NextAttemptAt: oldTime, Trigger: "auto", CreatedAt: oldTime})
+	e.db.DB.Create(&store.PushJob{BindingID: b.ID, Status: store.PushRunning, NextAttemptAt: oldTime, Trigger: "auto", CreatedAt: oldTime})
+
+	// 保留 90 天内且每个绑定至少留 3 条终态：近期有 1 条，故超期终态应留 2 条、删 8 条；排队/运行中不动。
+	if err := e.push.Cleanup(context.Background(), 90, 3); err != nil {
+		t.Fatalf("Cleanup 失败：%v", err)
+	}
+	var terminalCount, activeCount int64
+	e.db.DB.Model(&store.PushJob{}).Where("status IN ?", []string{store.PushSuccess, store.PushFailed, store.PushSkipped}).Count(&terminalCount)
+	e.db.DB.Model(&store.PushJob{}).Where("status IN ?", []string{store.PushQueued, store.PushRunning}).Count(&activeCount)
+	if terminalCount != 3 || activeCount != 2 {
+		t.Errorf("Cleanup 后终态=%d（期望 3），活跃=%d（期望 2）", terminalCount, activeCount)
 	}
 }

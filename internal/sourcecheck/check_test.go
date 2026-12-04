@@ -136,8 +136,39 @@ func TestCheckWarnings(t *testing.T) {
 	if !hasCode(r.Warnings, CodeNotifyNotAlways) {
 		t.Errorf("应警告 notify != always：%v", r.Warnings)
 	}
-	if !hasCode(r.Warnings, CodeDebugEnabled) {
-		t.Errorf("应警告 debug == true：%v", r.Warnings)
+	if len(r.Warnings) != 1 {
+		t.Errorf("不应再产生已废弃的调试模式警告：%v", r.Warnings)
+	}
+}
+
+func TestCheckIncompatibleRegex(t *testing.T) {
+	for _, pat := range []string{"(?i)^/api/", "(?s)^/api/.*", "(?m)^/api/", "(?U)^/api/+", "(?-i)^/api/"} {
+		d := validDoc()
+		d.Matchers[0].Path = pat
+		r := Check(d)
+		if !hasCode(r.Violations, CodeIncompatibleRegex) {
+			t.Errorf("匹配路径正则 %q 应报不兼容移动端 JS：%v", pat, r.Violations)
+		}
+	}
+
+	d := validDoc()
+	d.Fields = append(d.Fields, source.FieldDoc{
+		Key:     "sid",
+		Name:    "会话标识",
+		Matcher: "api",
+		In:      "regex",
+		Path:    `(?i)sid=(\w+)`,
+		RegexOn: "body",
+	})
+	r := Check(d)
+	if !hasCode(r.Violations, CodeIncompatibleRegex) {
+		t.Errorf("字段读取正则含 (?i) 应报不兼容移动端 JS：%v", r.Violations)
+	}
+
+	okDoc := validDoc()
+	okDoc.Matchers[0].Path = `^/api/(?:alpha|beta)/`
+	if r := Check(okDoc); hasCode(r.Violations, CodeIncompatibleRegex) {
+		t.Errorf("标准 ES2015 非捕获分组不应报错：%v", r.Violations)
 	}
 }
 

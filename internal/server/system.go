@@ -153,13 +153,17 @@ type updateView struct {
 // updateTTL 内重复检查直接用上次的结果，免得每次打开页面都请求 GitHub。
 const updateTTL = time.Hour
 
-// handleSystemUpdate 查 GitHub 上的最新版本。失败时把原因放在 error 里返回 200，页面照常显示。
+// handleSystemUpdate 查 GitHub 上的最新版本。失败时把原因放在 error 里返回 200，页面照常显示；
+// 请求外部网络前释放锁，且不缓存临时网络错误。
 func (s *Server) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
-	s.updateMu.Lock()
-	defer s.updateMu.Unlock()
-	if s.update != nil && s.now().Sub(s.update.CheckedAt) < updateTTL && r.URL.Query().Get("force") == "" {
-		writeJSON(w, http.StatusOK, s.update)
-		return
+	if r.URL.Query().Get("force") == "" {
+		s.updateMu.Lock()
+		cached := s.update
+		s.updateMu.Unlock()
+		if cached != nil && s.now().Sub(cached.CheckedAt) < updateTTL {
+			writeJSON(w, http.StatusOK, cached)
+			return
+		}
 	}
 	v := &updateView{
 		Current:   buildinfo.Version,
@@ -172,8 +176,10 @@ func (s *Server) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
 	} else {
 		v.Latest, v.URL = latest, url
 		v.Newer = newerVersion(latest, buildinfo.Version)
+		s.updateMu.Lock()
+		s.update = v
+		s.updateMu.Unlock()
 	}
-	s.update = v
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -224,43 +230,100 @@ func buildChannel(version string) string {
 	if version == "edge" {
 		return "edge"
 	}
-	if !strings.Contains(version, "-") {
-		if _, ok := parseSemver(version); ok {
-			return "release"
-		}
+	if sv, ok := parseSemver(version); ok && sv.pre == "" {
+		return "release"
 	}
 	return "dev"
 }
 
-// newerVersion 比较 vX.Y.Z：latest 比 current 高时为 true。current 不是正式版本号（如 dev、edge）时不比较。
+// newerVersion 比较语义化版本号：latest 比 current 高时为 true，正式版高于同号预发布版。
+// current 不是合法语义化版本号（如 dev、edge）时不比较。
 func newerVersion(latest, current string) bool {
 	l, ok1 := parseSemver(latest)
 	c, ok2 := parseSemver(current)
 	if !ok1 || !ok2 {
 		return false
 	}
-	for i := range l {
-		if l[i] != c[i] {
-			return l[i] > c[i]
-		}
-	}
-	return false
+	return compareSemver(l, c) > 0
 }
 
-func parseSemver(v string) ([3]int, bool) {
-	var out [3]int
+type semver struct {
+	core [3]int
+	pre  string
+}
+
+func parseSemver(v string) (semver, bool) {
+	var out semver
 	v = strings.TrimPrefix(v, "v")
-	v, _, _ = strings.Cut(v, "-")
-	parts := strings.Split(v, ".")
+	v, _, _ = strings.Cut(v, "+")
+	core, pre, hasPre := strings.Cut(v, "-")
+	if hasPre && pre == "" {
+		return out, false
+	}
+	parts := strings.Split(core, ".")
 	if len(parts) != 3 {
 		return out, false
 	}
 	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil {
+		if p == "" {
 			return out, false
 		}
-		out[i] = n
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return out, false
+		}
+		out.core[i] = n
 	}
+	out.pre = pre
 	return out, true
+}
+
+func compareSemver(a, b semver) int {
+	for i := range a.core {
+		if a.core[i] != b.core[i] {
+			if a.core[i] > b.core[i] {
+				return 1
+			}
+			return -1
+		}
+	}
+	switch {
+	case a.pre == b.pre:
+		return 0
+	case a.pre == "":
+		return 1
+	case b.pre == "":
+		return -1
+	}
+	pa := strings.Split(a.pre, ".")
+	pb := strings.Split(b.pre, ".")
+	for i := 0; i < len(pa) && i < len(pb); i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		na, erra := strconv.Atoi(pa[i])
+		nb, errb := strconv.Atoi(pb[i])
+		switch {
+		case erra == nil && errb == nil:
+			if na > nb {
+				return 1
+			}
+			return -1
+		case erra == nil:
+			return -1
+		case errb == nil:
+			return 1
+		case pa[i] > pb[i]:
+			return 1
+		default:
+			return -1
+		}
+	}
+	if len(pa) > len(pb) {
+		return 1
+	}
+	if len(pa) < len(pb) {
+		return -1
+	}
+	return 0
 }

@@ -12,8 +12,9 @@ import (
 
 // 版本保留：每个“身份 + 字段”至少留最近 KeepVersions 个，并且 KeepDays 天内的都留，取更宽松的；当前值永远保留。
 const (
-	KeepVersions = 50
-	KeepDays     = 180
+	KeepVersions    = 50
+	KeepDays        = 180
+	deleteChunkSize = 500
 )
 
 // ErrNotFound 表示版本不存在。
@@ -81,6 +82,13 @@ func (s *Service) changeVersion(ctx context.Context, versionID uint, check func(
 			if err := activate(tx, v.ID, *v.IdentityID, v.FieldID, now); err != nil {
 				return err
 			}
+			if err := tx.Model(&store.Identity{}).Where("id = ?", *v.IdentityID).Updates(map[string]any{
+				"probe_status":     "",
+				"probe_checked_at": nil,
+				"probe_message":    "",
+			}).Error; err != nil {
+				return err
+			}
 		case events.ValueRejected:
 			if err := tx.Model(&store.Version{}).Where("id = ?", v.ID).Updates(map[string]any{"status": store.VersionRejected, "reason": detail}).Error; err != nil {
 				return err
@@ -107,6 +115,30 @@ func (s *Service) changeVersion(ctx context.Context, versionID uint, check func(
 	}
 	s.Bus.Publish(ev)
 	return nil
+}
+
+// DeleteIdentity 在同一事务内删除身份的全部版本、排队中或运行中的推送任务、以及该身份本身；
+// 身份不存在时返回 ErrNotFound。
+func (s *Service) DeleteIdentity(ctx context.Context, identityID uint) error {
+	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ident store.Identity
+		if err := tx.First(&ident, identityID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if err := tx.Where("identity_id = ?", identityID).Delete(&store.Version{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("identity_id = ? AND status IN ?", identityID, []string{store.PushQueued, store.PushRunning}).Delete(&store.PushJob{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&store.Batch{}).Where("identity_id = ?", identityID).Update("identity_id", nil).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&ident).Error
+	})
 }
 
 // Cleanup 按保留策略删除旧版本和已经没有版本的旧批次，并清掉来源或字段删除后留下的数据，返回删除的版本数。
@@ -151,11 +183,11 @@ func (s *Service) Cleanup(ctx context.Context) (int, error) {
 		if keep >= len(ids) {
 			continue
 		}
-		res := db.Where("id IN ?", ids[keep:]).Delete(&store.Version{})
-		if res.Error != nil {
-			return deleted, res.Error
+		n, err := deleteVersionsByIDs(db, ids[keep:])
+		deleted += n
+		if err != nil {
+			return deleted, err
 		}
-		deleted += int(res.RowsAffected)
 	}
 	n, err := pruneOrphans(db)
 	deleted += n
@@ -164,6 +196,23 @@ func (s *Service) Cleanup(ctx context.Context) (int, error) {
 	}
 	err = db.Where("status = ? AND created_at < ? AND id NOT IN (?)", store.BatchDone, cutoff, db.Model(&store.Version{}).Select("batch_id")).Delete(&store.Batch{}).Error
 	return deleted, err
+}
+
+// deleteVersionsByIDs 按固定批次大小分批删除版本，避免单条 IN 语句超过 SQLite 参数上限。
+func deleteVersionsByIDs(db *gorm.DB, ids []uint) (int, error) {
+	deleted := 0
+	for start := 0; start < len(ids); start += deleteChunkSize {
+		end := start + deleteChunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		res := db.Where("id IN ?", ids[start:end]).Delete(&store.Version{})
+		if res.Error != nil {
+			return deleted, res.Error
+		}
+		deleted += int(res.RowsAffected)
+	}
+	return deleted, nil
 }
 
 // pruneOrphans 删掉来源已不存在的身份、批次、版本和映射，字段已删掉的版本，

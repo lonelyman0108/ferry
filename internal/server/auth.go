@@ -130,9 +130,36 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, value 
 		Path:     "/",
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   s.isHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
+}
+
+// issueSession 为管理员签发新会话并写入 Cookie。
+func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, db *gorm.DB, userID uint, now time.Time) error {
+	raw, hash, err := auth.NewToken("")
+	if err != nil {
+		return err
+	}
+	sess := store.Session{
+		ID:         hash,
+		UserID:     userID,
+		ExpiresAt:  now.Add(sessionTTL),
+		LastSeenAt: now,
+		IP:         s.clientIP(r),
+		UserAgent:  store.TruncateUTF8(r.UserAgent(), 255),
+	}
+	if err := db.Create(&sess).Error; err != nil {
+		return err
+	}
+	s.setSessionCookie(w, r, raw, int(sessionTTL/time.Second))
+	return nil
+}
+
+// cleanupSessions 删除已过期的登录会话，返回删除条数。
+func (s *Server) cleanupSessions(ctx context.Context) (int64, error) {
+	res := s.store().DB.WithContext(ctx).Where("expires_at < ?", s.now()).Delete(&store.Session{})
+	return res.RowsAffected, res.Error
 }
 
 type loginInput struct {
@@ -152,7 +179,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if !s.limiter.allow(ip, s.now()) {
 		writeError(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后重试")
 		return
@@ -179,21 +206,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.limiter.reset(ip)
 
-	raw, hash, err := auth.NewToken("")
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	sess := store.Session{
-		ID: hash, UserID: u.ID, ExpiresAt: now.Add(sessionTTL), LastSeenAt: now,
-		IP: ip, UserAgent: store.TruncateUTF8(r.UserAgent(), 255),
-	}
-	if err := db.Create(&sess).Error; err != nil {
+	if err := s.issueSession(w, r, db, u.ID, now); err != nil {
 		s.internalError(w, r, err)
 		return
 	}
 	s.audit(r, actorUser(u.ID), "auth.login", "", "")
-	s.setSessionCookie(w, r, raw, int(sessionTTL/time.Second))
 	writeJSON(w, http.StatusOK, userView{ID: u.ID, Username: u.Username, Version: buildinfo.Version})
 }
 

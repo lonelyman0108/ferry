@@ -7,8 +7,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -19,6 +21,9 @@ import (
 	"github.com/lonelyman0108/ferry/internal/config"
 	"github.com/lonelyman0108/ferry/internal/events"
 	"github.com/lonelyman0108/ferry/internal/ingest"
+	"github.com/lonelyman0108/ferry/internal/notify"
+	"github.com/lonelyman0108/ferry/internal/push"
+	"github.com/lonelyman0108/ferry/internal/secret"
 	"github.com/lonelyman0108/ferry/internal/store"
 	"github.com/lonelyman0108/ferry/script"
 )
@@ -39,24 +44,37 @@ type Options struct {
 type Server struct {
 	configPath string
 
-	mu         sync.RWMutex
-	cfg        *config.Config
-	st         *store.Store
-	ownsStore  bool
-	setupToken string
+	mu             sync.RWMutex
+	cfg            *config.Config
+	st             *store.Store
+	ownsStore      bool
+	setupToken     string
+	cachedBox      *secret.Box
+	ingestSvc      *ingest.Service
+	pushSvc        *push.Service
+	notifySvc      *notify.Service
+	trustedProxies []netip.Prefix
+	ready          atomic.Bool
 
 	// setupMu 保证同一时刻只有一个初始化请求在执行。
 	setupMu sync.Mutex
 	limiter *loginLimiter
-	// phoneLimiter 限制手机端接口（规则、回传）的请求频率。
+	// phoneLimiter 限制手机端接口（规则、回传、订阅文件）的请求频率。
 	phoneLimiter *rateLimiter
 	// sealedFailLimiter 限制加密请求解不开时写审计的频率。
 	sealedFailLimiter *rateLimiter
-	// Bus 发出回传处理产生的事件，目的地推送和通知订阅它。
+	// Bus 发出回传处理产生的事件，目的地推送、通知与 SSE 订阅它。
 	Bus *events.Bus
 	// HTTP 用于访问目的地和主动探测；为 nil 时用各自的默认客户端。测试里可以替换。
 	HTTP *http.Client
 	now  func() time.Time
+
+	batchWakeCh  chan struct{}
+	pushWakeCh   chan struct{}
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	sseHub       *eventHub
+	sseHeartbeat time.Duration
 
 	listen    string
 	startedAt time.Time
@@ -74,24 +92,32 @@ func New(o Options) (*Server, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Server{
 		configPath:        o.ConfigPath,
 		cfg:               cfg,
 		st:                o.Store,
+		trustedProxies:    parseTrustedProxies(cfg.TrustedProxies),
 		limiter:           newLoginLimiter(5, 15*time.Minute),
 		phoneLimiter:      newRateLimiter(120, time.Minute),
 		sealedFailLimiter: newRateLimiter(1, 10*time.Minute),
 		Bus:               &events.Bus{},
 		now:               time.Now,
+		batchWakeCh:       make(chan struct{}, 1),
+		pushWakeCh:        make(chan struct{}, 1),
+		baseCtx:           baseCtx,
+		baseCancel:        baseCancel,
+		sseHeartbeat:      defaultSSEHeartbeat,
 		listen:            o.Listen,
 		startedAt:         time.Now(),
 		releaseURL:        "https://github.com/" + buildinfo.Repo + "/releases/latest",
 		networkTestURL:    "https://raw.githubusercontent.com/" + buildinfo.Repo + "/main/README.md",
 	}
+	s.sseHub = newEventHub(func() time.Time { return s.now() })
 	if s.listen == "" {
 		s.listen = cfg.Listen
 	}
-	// 当前值变化时排推送任务；所有事件按通知规则发通知。未初始化时直接忽略。
+	// 当前值变化时排推送任务；所有事件按通知规则发通知并推送至 SSE。未初始化时直接忽略。
 	s.Bus.Subscribe(func(e events.Event) {
 		if p, err := s.pusher(); err == nil {
 			p.OnEvent(e)
@@ -102,16 +128,21 @@ func New(o Options) (*Server, error) {
 			n.OnEvent(e)
 		}
 	})
+	s.Bus.Subscribe(s.sseHub.broadcast)
 	st, err := s.setupState(context.Background())
 	if err != nil {
+		baseCancel()
 		return nil, err
 	}
 	if st.NeedsConfig || st.NeedsAdmin {
 		raw, _, err := auth.NewToken("")
 		if err != nil {
+			baseCancel()
 			return nil, err
 		}
 		s.setupToken = raw
+	} else {
+		s.ready.Store(true)
 	}
 	return s, nil
 }
@@ -123,14 +154,60 @@ func (s *Server) SetupToken() string {
 	return s.setupToken
 }
 
-// Close 关闭由向导打开的数据库连接；调用方传入的 Store 由调用方自己关闭。
+// Wait 等待在途通知发送完成，供优雅停机阶段调用。
+func (s *Server) Wait(ctx context.Context) error {
+	s.mu.RLock()
+	n := s.notifySvc
+	s.mu.RUnlock()
+	if n == nil {
+		return nil
+	}
+	err := n.Wait(ctx)
+	if err != nil {
+		s.baseCancel()
+	}
+	return err
+}
+
+// Close 取消根上下文并关闭由向导打开的数据库连接；调用方传入的 Store 由调用方自己关闭。
 func (s *Server) Close() error {
+	s.baseCancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ownsStore && s.st != nil {
 		return s.st.Close()
 	}
 	return nil
+}
+
+// box 返回缓存的主密钥加解密器，避免在热路径或循环内反复构造。
+func (s *Server) box() (*secret.Box, error) {
+	s.mu.RLock()
+	if s.cachedBox != nil {
+		b := s.cachedBox
+		s.mu.RUnlock()
+		return b, nil
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cachedBox != nil {
+		return s.cachedBox, nil
+	}
+	if s.cfg == nil {
+		return nil, errors.New("尚未初始化")
+	}
+	key, err := s.cfg.Key()
+	if err != nil {
+		return nil, err
+	}
+	b, err := secret.New(key)
+	if err != nil {
+		return nil, err
+	}
+	s.cachedBox = b
+	return b, nil
 }
 
 func (s *Server) store() *store.Store {
@@ -149,7 +226,7 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write([]byte("ok"))
 	})
 
-	r.With(s.requireReady).Get("/sub/{token}/{file}", s.handleSubscriptionFile)
+	r.With(s.requireReady, s.limitByIP).Get("/sub/{token}/{file}", s.handleSubscriptionFile)
 	r.Get("/script/ferry.js", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=300")
@@ -194,6 +271,7 @@ func (s *Server) Handler() http.Handler {
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(s.authenticate(false))
+				r.Get("/events", s.handleEvents)
 				r.Post("/sources", s.handleCreateSource)
 				r.Post("/sources/import/preview", s.handleImportPreview)
 				r.Post("/sources/import", s.handleImportSource)
@@ -208,7 +286,6 @@ func (s *Server) Handler() http.Handler {
 				r.Post("/endpoints", s.handleCreateEndpoint)
 				r.Put("/endpoints/{id}", s.handleUpdateEndpoint)
 				r.Delete("/endpoints/{id}", s.handleDeleteEndpoint)
-				r.Get("/subscriptions", s.handleListSubscriptions)
 				r.Post("/subscriptions", s.handleCreateSubscription)
 				r.Get("/subscriptions/{id}", s.handleGetSubscription)
 				r.Get("/subscriptions/{id}/preview", s.handleSubscriptionPreview)
@@ -218,28 +295,32 @@ func (s *Server) Handler() http.Handler {
 				r.Post("/subscriptions/{id}/transport-key/reveal", s.handleRevealTransportKey)
 				r.Post("/subscriptions/{id}/transport-key/rotate", s.handleRotateTransportKey)
 				r.Post("/versions/{id}/reveal", s.handleRevealVersion)
-				r.Get("/destinations", s.handleListDestinations)
 				r.Post("/destinations", s.handleCreateDestination)
+				r.Post("/destinations/test", s.handleTestDestinationDraft)
 				r.Put("/destinations/{id}", s.handleUpdateDestination)
 				r.Delete("/destinations/{id}", s.handleDeleteDestination)
 				r.Post("/destinations/{id}/test", s.handleTestDestination)
-				r.Get("/bindings", s.handleListBindings)
 				r.Post("/bindings", s.handleCreateBinding)
 				r.Put("/bindings/{id}", s.handleUpdateBinding)
 				r.Delete("/bindings/{id}", s.handleDeleteBinding)
-				r.Get("/pushes", s.handleListPushes)
 				r.Post("/pushes", s.handleManualPush)
 				r.Post("/pushes/{id}/retry", s.handleRetryPush)
-				r.Get("/identities/{id}/pushes", s.handleIdentityPushes)
 				r.Get("/channels", s.handleListChannels)
 				r.Post("/channels", s.handleCreateChannel)
+				r.Post("/channels/test", s.handleTestChannelDraft)
 				r.Put("/channels/{id}", s.handleUpdateChannel)
 				r.Delete("/channels/{id}", s.handleDeleteChannel)
 				r.Post("/channels/{id}/test", s.handleTestChannel)
+				r.Post("/notify/channels/test", s.handleTestChannelDraft)
+				r.Post("/notify/channels/{id}/test", s.handleTestChannel)
 				r.Get("/notify-rules", s.handleListRules)
 				r.Post("/notify-rules", s.handleCreateRule)
 				r.Put("/notify-rules/{id}", s.handleUpdateRule)
 				r.Delete("/notify-rules/{id}", s.handleDeleteRule)
+				r.Post("/identities/{id}/probe", s.handleProbeIdentity)
+				r.Patch("/identities/{id}", s.handlePatchIdentity)
+				r.Delete("/identities/{id}", s.handleDeleteIdentity)
+				r.Post("/identities/{id}/review", s.handleReviewIdentity)
 				r.Post("/versions/{id}/approve", s.versionAction("version.approve", func(svc *ingest.Service, r *http.Request, id uint) error { return svc.Approve(r.Context(), id) }))
 				r.Post("/versions/{id}/reject", s.versionAction("version.reject", func(svc *ingest.Service, r *http.Request, id uint) error { return svc.Reject(r.Context(), id) }))
 				r.Post("/versions/{id}/activate", s.versionAction("version.activate", func(svc *ingest.Service, r *http.Request, id uint) error { return svc.Activate(r.Context(), id) }))
@@ -256,10 +337,16 @@ func (s *Server) Handler() http.Handler {
 				r.Get("/sources/{id}", s.handleGetSource)
 				r.Get("/sources/{id}/export", s.handleExportSource)
 				r.Get("/repos", s.handleListRepos)
+				r.Get("/repos/{id}/items/{key}", s.handleGetRepoItem)
 				r.Get("/endpoints", s.handleListEndpoints)
+				r.Get("/subscriptions", s.handleListSubscriptions)
+				r.Get("/destinations", s.handleListDestinations)
+				r.Get("/bindings", s.handleListBindings)
+				r.Get("/pushes", s.handleListPushes)
 				r.Get("/identities", s.handleListIdentities)
 				r.Get("/identities/{id}", s.handleGetIdentity)
 				r.Get("/identities/{id}/versions", s.handleListVersions)
+				r.Get("/identities/{id}/pushes", s.handleIdentityPushes)
 				r.Get("/batches", s.handleListBatches)
 			})
 			r.Group(func(r chi.Router) {
@@ -273,9 +360,13 @@ func (s *Server) Handler() http.Handler {
 	return r
 }
 
-// requireReady 在初始化完成前拒绝除向导以外的接口。
+// requireReady 在初始化完成前拒绝除向导以外的接口；就绪后直接走内存原子标记，避免每请求查库。
 func (s *Server) requireReady(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.ready.Load() {
+			next.ServeHTTP(w, r)
+			return
+		}
 		st, err := s.setupState(r.Context())
 		if err != nil {
 			s.internalError(w, r, err)
@@ -285,6 +376,7 @@ func (s *Server) requireReady(next http.Handler) http.Handler {
 			writeError(w, http.StatusServiceUnavailable, "尚未初始化，需完成初始化向导")
 			return
 		}
+		s.ready.Store(true)
 		next.ServeHTTP(w, r)
 	})
 }

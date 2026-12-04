@@ -286,3 +286,63 @@ func (s *Server) handleTestDestination(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, identityFrom(r.Context()).actor(), "destination.test", "destination:"+d.Name, strconv.FormatBool(result["ok"].(bool)))
 	writeJSON(w, http.StatusOK, result)
 }
+
+type destinationTestInput struct {
+	ID     uint        `json:"id,omitempty"`
+	Name   string      `json:"name,omitempty"`
+	Kind   string      `json:"kind"`
+	Config dest.Config `json:"config"`
+}
+
+// handleTestDestinationDraft 在保存前测试草稿目的地配置；传入 id 且密钥字段留空时复用已保存的密钥。
+func (s *Server) handleTestDestinationDraft(w http.ResponseWriter, r *http.Request) {
+	var in destinationTestInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	cfg := in.Config
+	kind := strings.TrimSpace(in.Kind)
+	name := strings.TrimSpace(in.Name)
+	if in.ID != 0 {
+		var existing store.Destination
+		if err := s.store().DB.WithContext(r.Context()).First(&existing, in.ID).Error; err != nil {
+			s.writeFindError(w, r, err, "目的地不存在")
+			return
+		}
+		if kind == "" {
+			kind = existing.Kind
+		} else if kind != existing.Kind {
+			writeError(w, http.StatusBadRequest, "目的地类型不可修改")
+			return
+		}
+		if name == "" {
+			name = existing.Name
+		}
+		old, err := s.destinationConfig(existing)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		cfg = cfg.MergeSecrets(old)
+	}
+	if err := dest.Validate(kind, cfg); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	a, err := dest.New(kind, cfg, s.HTTP)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	result := map[string]any{"ok": true}
+	if err := a.Test(ctx); err != nil {
+		result = map[string]any{"ok": false, "error": err.Error()}
+	}
+	if name == "" {
+		name = "draft"
+	}
+	s.audit(r, identityFrom(r.Context()).actor(), "destination.test", "destination:"+name, strconv.FormatBool(result["ok"].(bool)))
+	writeJSON(w, http.StatusOK, result)
+}

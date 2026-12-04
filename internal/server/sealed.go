@@ -129,7 +129,15 @@ func (s *Server) sealedSubscription(ctx context.Context, kid string) (store.Subs
 func (s *Server) handleSealed(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "请求正文过大")
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "请求正文过大")
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		writeError(w, http.StatusBadRequest, "读取请求正文失败")
 		return
 	}
 	kid := r.Header.Get(kidHeader)
@@ -249,7 +257,7 @@ func (s *Server) writeSealed(w http.ResponseWriter, r *http.Request, keys *trans
 // sealedUnauthorized 拒绝解不开的请求，不区分是编号不存在、被篡改还是密钥不对。
 // 同一个编号（编号不存在时按来源 IP）每 10 分钟最多记一条审计，免得被刷屏。
 func (s *Server) sealedUnauthorized(w http.ResponseWriter, r *http.Request, m *store.Subscription, kid string) {
-	actor, target, key := "system", "kid:"+store.TruncateUTF8(kid, 32), "ip:"+clientIP(r)
+	actor, target, key := "system", "kid:"+store.TruncateUTF8(kid, 32), "ip:"+s.clientIP(r)
 	if m != nil {
 		actor, target, key = "subscription:"+strconv.FormatUint(uint64(m.ID), 10), "subscription:"+m.Name, "kid:"+kid
 	}

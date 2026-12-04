@@ -17,16 +17,38 @@ import (
 
 var varNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
-// pusher 用当前的数据库和主密钥构造推送服务。
+// pusher 返回缓存的推送服务，保证手动推送与后台任务共用按 binding_id 的互斥锁与唤醒通道。
 func (s *Server) pusher() (*push.Service, error) {
-	if s.store() == nil {
-		return nil, errors.New("尚未初始化")
+	s.mu.RLock()
+	if s.pushSvc != nil {
+		svc := s.pushSvc
+		s.mu.RUnlock()
+		return svc, nil
 	}
+	s.mu.RUnlock()
+
 	b, err := s.box()
 	if err != nil {
 		return nil, err
 	}
-	return &push.Service{DB: s.store().DB, Box: b, Bus: s.Bus, Now: s.now, Adapter: s.adapter}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pushSvc != nil {
+		return s.pushSvc, nil
+	}
+	if s.st == nil {
+		return nil, errors.New("尚未初始化")
+	}
+	svc := &push.Service{
+		DB:      s.st.DB,
+		Box:     b,
+		Bus:     s.Bus,
+		Now:     func() time.Time { return s.now() },
+		Adapter: s.adapter,
+	}
+	svc.SetWake(s.pushWakeCh)
+	s.pushSvc = svc
+	return svc, nil
 }
 
 type bindingInput struct {
@@ -80,6 +102,17 @@ func (in bindingInput) apply(db *gorm.DB, b *store.Binding) error {
 			return fmt.Errorf("变量名 %q 仅允许字母、数字和 _，且不能以数字开头", to)
 		}
 		rename[from] = to
+	}
+	finalNames := make(map[string]string, len(src.Outputs))
+	for _, o := range src.Outputs {
+		target := o.Name
+		if r := rename[o.Name]; r != "" {
+			target = r
+		}
+		if prev, dup := finalNames[target]; dup {
+			return fmt.Errorf("输出变量 %s 与 %s 映射到了相同的目标变量名 %q", prev, o.Name, target)
+		}
+		finalNames[target] = o.Name
 	}
 	raw, _ := json.Marshal(rename)
 	b.SourceID, b.DestinationID, b.Mode, b.Rename = in.SourceID, in.DestinationID, in.Mode, string(raw)
@@ -277,15 +310,8 @@ func (s *Server) handleManualPush(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	job, err := p.Enqueue(r.Context(), b, in.IdentityID, "manual")
-	if err == nil {
-		_, err = p.Run(r.Context(), job.ID)
-	}
+	job, err := p.PushNow(r.Context(), b, in.IdentityID, "manual")
 	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	if err := db.First(&job, job.ID).Error; err != nil {
 		s.internalError(w, r, err)
 		return
 	}

@@ -31,7 +31,7 @@ const (
 	CodeMissingCases      = "missing_cases"
 	CodeCaseFailed        = "case_failed"
 	CodeNotifyNotAlways   = "notify_not_always"
-	CodeDebugEnabled      = "debug_enabled"
+	CodeIncompatibleRegex = "incompatible_regex"
 	CodeHighEntropySample = "high_entropy_sample"
 	CodeHubInlineIcon     = "hub_inline_icon"
 	CodeInvalidIconFile   = "invalid_icon_file"
@@ -114,6 +114,27 @@ func Check(d source.Doc) Report {
 				Message: reason,
 			})
 		}
+		if m.Path != "" {
+			if err := rules.ValidateJSRegex(m.Path); err != nil {
+				r.Violations = append(r.Violations, Issue{
+					Code:    CodeIncompatibleRegex,
+					Path:    fmt.Sprintf("matchers[%d].path", i),
+					Message: fmt.Sprintf("路径正则不兼容移动端 JavaScript：%v", err),
+				})
+			}
+		}
+	}
+
+	for i, f := range d.Fields {
+		if f.In == rules.InRegex && f.Path != "" {
+			if err := rules.ValidateJSRegex(f.Path); err != nil {
+				r.Violations = append(r.Violations, Issue{
+					Code:    CodeIncompatibleRegex,
+					Path:    fmt.Sprintf("fields[%d].path", i),
+					Message: fmt.Sprintf("读取正则不兼容移动端 JavaScript：%v", err),
+				})
+			}
+		}
 	}
 
 	if d.Probe != nil {
@@ -127,13 +148,6 @@ func Check(d source.Doc) Report {
 			Code:    CodeNotifyNotAlways,
 			Path:    "notify",
 			Message: "回传通知未设为「每次回传」，部分回传不会在手机端弹出通知",
-		})
-	}
-	if d.Debug {
-		r.Warnings = append(r.Warnings, Issue{
-			Code:    CodeDebugEnabled,
-			Path:    "debug",
-			Message: "已开启调试模式，未命中的请求也会上报调试信息",
 		})
 	}
 	return r

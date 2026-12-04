@@ -5,8 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 var testKey = base64.StdEncoding.EncodeToString(make([]byte, 32))
@@ -132,8 +136,8 @@ func TestParseURL(t *testing.T) {
 		"postgresql://h/db":                        {DriverPostgres, "postgresql://h/db"},
 		"sqlite:///data/ferry.db":                  {DriverSQLite, "/data/ferry.db"},
 		"sqlite://ferry.db":                        {DriverSQLite, "ferry.db"},
-		"mysql://u:p%40ss@h:3306/db":               {DriverMySQL, "u:p@ss@tcp(h:3306)/db?charset=utf8mb4&loc=UTC&parseTime=True"},
-		"mysql://u@h/db?loc=Local":                 {DriverMySQL, "u@tcp(h)/db?charset=utf8mb4&loc=Local&parseTime=True"},
+		"mysql://u:p%40ss@h:3306/db":               {DriverMySQL, "u:p@ss@tcp(h:3306)/db?parseTime=true&charset=utf8mb4"},
+		"mysql://u@h/db?loc=Local":                 {DriverMySQL, "u@tcp(h)/db?loc=Local&parseTime=true&charset=utf8mb4"},
 	}
 	for in, want := range cases {
 		got, err := ParseURL(in)
@@ -141,10 +145,70 @@ func TestParseURL(t *testing.T) {
 			t.Errorf("ParseURL(%q) = %+v, %v；期望 %+v", in, got, err, want)
 		}
 	}
+
+	// MySQL 密码含 / ? # @ 等特殊字符时，经 FormatDSN 生成后可被驱动完整还原。
+	special, err := ParseURL("mysql://admin:p%2Fw%3Fa%23b%40c@db.example:3306/ferry_db")
+	if err != nil {
+		t.Fatalf("ParseURL 特殊密码失败：%v", err)
+	}
+	parsed, err := mysql.ParseDSN(special.DSN)
+	if err != nil {
+		t.Fatalf("ParseDSN(%q) 失败：%v", special.DSN, err)
+	}
+	if parsed.User != "admin" || parsed.Passwd != "p/w?a#b@c" || parsed.Addr != "db.example:3306" || parsed.DBName != "ferry_db" ||
+		!parsed.ParseTime || parsed.Loc != time.UTC || parsed.Params["charset"] != "utf8mb4" {
+		t.Errorf("MySQL DSN 还原结果不对：%+v", parsed)
+	}
+
 	for _, bad := range []string{"ferry.db", "oracle://h/db", "mysql://h", "sqlite://"} {
 		if _, err := ParseURL(bad); err == nil {
 			t.Errorf("ParseURL(%q) 应报错", bad)
 		}
+	}
+}
+
+func TestSaveCreatesParentDirs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "dir", "ferry.yaml")
+	if err := valid().Save(path); err != nil {
+		t.Fatalf("自动创建上级目录并保存失败：%v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("保存后的配置文件不存在：%v", err)
+	}
+}
+
+func TestTrustedProxies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ferry.yaml")
+	c := valid()
+	c.TrustedProxies = []string{"127.0.0.1", "10.0.0.0/8"}
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FERRY_TRUSTED_PROXIES", "192.168.1.1")
+	got, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.TrustedProxies, []string{"127.0.0.1", "10.0.0.0/8"}) || got.Sources.TrustedProxies.From != SourceFile {
+		t.Errorf("文件里的 trusted_proxies 应优先：%v %+v", got.TrustedProxies, got.Sources.TrustedProxies)
+	}
+
+	t.Setenv("FERRY_DATABASE_DRIVER", DriverSQLite)
+	t.Setenv("FERRY_DATABASE_DSN", "x.db")
+	t.Setenv("FERRY_MASTER_KEY", testKey)
+	t.Setenv("FERRY_TRUSTED_PROXIES", " 127.0.0.1 , 172.16.0.0/12 , ")
+	gotEnv, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotEnv.TrustedProxies, []string{"127.0.0.1", "172.16.0.0/12"}) || gotEnv.Sources.TrustedProxies != (Source{From: SourceEnv, Env: "FERRY_TRUSTED_PROXIES"}) {
+		t.Errorf("环境变量 trusted_proxies = %v %+v", gotEnv.TrustedProxies, gotEnv.Sources.TrustedProxies)
+	}
+
+	bad := valid()
+	bad.TrustedProxies = []string{"not-an-ip"}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+		t.Errorf("非法 trusted_proxies 应报错：%v", err)
 	}
 }
 

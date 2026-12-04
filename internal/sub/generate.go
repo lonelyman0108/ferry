@@ -49,7 +49,11 @@ func Generate(p Params) ([]byte, error) {
 	hosts := source.Hostnames(p.Sources)
 	arg := scriptArgument(p)
 	script := ScriptURL(p.BaseURL, p.ScriptURL)
-	title := "Ferry · " + p.Name
+	name := SanitizeName(p.Name)
+	title := "Ferry"
+	if name != "" {
+		title = "Ferry · " + name
+	}
 	desc := "本人账号登录态同步至自建 Ferry；回传时显示通知。"
 	sealed := p.KID != ""
 	if sealed && !SupportsSealed(p.Client) {
@@ -123,10 +127,66 @@ func buildTriggers(docs []source.Doc) []trigger {
 	return out
 }
 
-var trailingDollar = regexp.MustCompile(`([^\\]|^)\$$`)
+// hasTrailingDollar 判断正则（或分支）末尾的 $ 是否为未转义的行尾锚点。
+// $ 前有偶数个连续反斜杠（含 0 个）时为锚点，奇数个时为被转义的字面量 \$。
+func hasTrailingDollar(s string) bool {
+	if !strings.HasSuffix(s, "$") {
+		return false
+	}
+	bs := 0
+	for i := len(s) - 2; i >= 0 && s[i] == '\\'; i-- {
+		bs++
+	}
+	return bs%2 == 0
+}
+
+// splitTopLevelAlternation 按顶层未转义且不在字符类或括号内的 | 拆分正则分支。
+func splitTopLevelAlternation(s string) []string {
+	var parts []string
+	start := 0
+	depth := 0
+	inClass := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			continue
+		}
+		switch c {
+		case '[':
+			inClass = true
+			if i+1 < len(s) && s[i+1] == '^' {
+				i++
+			}
+			if i+1 < len(s) && s[i+1] == ']' {
+				i++
+			}
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case '|':
+			if depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
 
 // URLPattern 把域名和路径正则拼成客户端用的 URL 正则。
 // 路径正则以 ^ 开头时接在域名后面；否则只按域名匹配，由脚本再按路径细分。
+// 存在顶层分支 | 时将路径部分包裹在 (?:...) 中，保证每个分支都锚定在目标域名下。
 // 结尾的 $ 放宽为允许后面跟 query 或 #，因为客户端匹配的是整个 URL。
 func URLPattern(host, path string) string {
 	var h string
@@ -140,10 +200,24 @@ func URLPattern(host, path string) string {
 	if !anchored || rest == "" {
 		return p + `/`
 	}
-	if trailingDollar.MatchString(rest) {
-		rest = rest[:len(rest)-1] + `(?:[?#].*)?$`
+	branches := splitTopLevelAlternation(rest)
+	if len(branches) == 1 {
+		if hasTrailingDollar(rest) {
+			rest = rest[:len(rest)-1] + `(?:[?#].*)?$`
+		}
+		return p + rest
 	}
-	return p + rest
+	for i, b := range branches {
+		b = strings.TrimPrefix(b, "^")
+		if !strings.HasPrefix(b, "/") && !strings.HasPrefix(b, `\/`) {
+			return p + `/`
+		}
+		if hasTrailingDollar(b) {
+			b = b[:len(b)-1] + `(?:[?#].*)?$`
+		}
+		branches[i] = b
+	}
+	return p + `(?:` + strings.Join(branches, "|") + `)`
 }
 
 // keyHelp 是模块参数里传输密钥的说明。

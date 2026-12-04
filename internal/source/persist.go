@@ -25,8 +25,9 @@ func FromModel(s store.Source) Doc {
 	enabled, mw, mi := s.Enabled, s.MergeWindowSec, s.MinIntervalSec
 	d := Doc{
 		Key: s.Key, Name: s.Name, Description: s.Description, Icon: s.Icon, Enabled: &enabled,
-		IdentityField: s.IdentityField, MergeWindow: &mw, Notify: s.NotifyMode, MinInterval: &mi, Debug: s.Debug, Review: s.ReviewMode,
-		Matchers: []MatcherDoc{}, Fields: []FieldDoc{}, Outputs: []OutputDoc{},
+		IdentityField: s.IdentityField, MergeWindow: &mw, Notify: s.NotifyMode, MinInterval: &mi, Review: s.ReviewMode,
+		ProbeIntervalHours: s.ProbeIntervalHours,
+		Matchers:           []MatcherDoc{}, Fields: []FieldDoc{}, Outputs: []OutputDoc{},
 	}
 	if s.Probe != "" {
 		var p probe.Spec
@@ -58,6 +59,16 @@ func preloadOrdered(db *gorm.DB) *gorm.DB {
 func Load(ctx context.Context, db *gorm.DB, id uint) (store.Source, error) {
 	var s store.Source
 	err := preloadOrdered(db.WithContext(ctx)).First(&s, id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return s, ErrNotFound
+	}
+	return s, err
+}
+
+// LoadByKey 按 key 读取一个来源。
+func LoadByKey(ctx context.Context, db *gorm.DB, key string) (store.Source, error) {
+	var s store.Source
+	err := preloadOrdered(db.WithContext(ctx)).Where(map[string]any{"key": key}).First(&s).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return s, ErrNotFound
 	}
@@ -117,9 +128,17 @@ func Update(ctx context.Context, db *gorm.DB, id uint, d Doc) (store.Source, err
 	return Load(ctx, db, id)
 }
 
-// Delete 删除来源及其匹配规则、字段和输出，连同它的身份、批次、版本、映射和这些映射的推送任务。
+// Delete 删除来源及其匹配规则、字段和输出，连同它的身份、批次、版本、映射和这些映射的推送任务，
+// 并从所有订阅的 SourceKeys 列表中移除该来源的 key。
 func Delete(ctx context.Context, db *gorm.DB, id uint) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var src store.Source
+		if err := tx.First(&src, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
 		// 不依赖数据库的级联：SQLite 连接没开外键时也要删干净，身份、版本、映射这些表本来也没有外键。
 		bindings := tx.Model(&store.Binding{}).Select("id").Where("source_id = ?", id)
 		if err := tx.Where("binding_id IN (?)", bindings).Delete(&store.PushJob{}).Error; err != nil {
@@ -130,15 +149,44 @@ func Delete(ctx context.Context, db *gorm.DB, id uint) error {
 				return err
 			}
 		}
-		res := tx.Delete(&store.Source{}, id)
-		if res.Error != nil {
-			return res.Error
+		if err := removeSourceKeyFromSubscriptions(tx, src.Key); err != nil {
+			return err
 		}
-		if res.RowsAffected == 0 {
-			return ErrNotFound
-		}
-		return nil
+		return tx.Delete(&src).Error
 	})
+}
+
+func removeSourceKeyFromSubscriptions(tx *gorm.DB, sourceKey string) error {
+	var subs []store.Subscription
+	if err := tx.Find(&subs).Error; err != nil {
+		return err
+	}
+	for _, sub := range subs {
+		var keys []string
+		if err := json.Unmarshal([]byte(sub.SourceKeys), &keys); err != nil || len(keys) == 0 {
+			continue
+		}
+		kept := make([]string, 0, len(keys))
+		changed := false
+		for _, k := range keys {
+			if k == sourceKey {
+				changed = true
+				continue
+			}
+			kept = append(kept, k)
+		}
+		if !changed {
+			continue
+		}
+		raw, err := json.Marshal(kept)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&store.Subscription{}).Where("id = ?", sub.ID).Update("source_keys", string(raw)).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Origin 记录来源导入或更新时的出处与版本摘要。
@@ -164,7 +212,7 @@ func SaveOrigin(ctx context.Context, db *gorm.DB, id uint, orig Origin) error {
 func applyScalars(s *store.Source, d Doc) {
 	s.Name, s.Description, s.Icon, s.Enabled = d.Name, d.Description, d.Icon, *d.Enabled
 	s.IdentityField, s.MergeWindowSec, s.NotifyMode = d.IdentityField, *d.MergeWindow, d.Notify
-	s.MinIntervalSec, s.Debug, s.ReviewMode = *d.MinInterval, d.Debug, d.Review
+	s.MinIntervalSec, s.ReviewMode, s.ProbeIntervalHours = *d.MinInterval, d.Review, d.ProbeIntervalHours
 	s.Probe = ""
 	if d.Probe != nil {
 		b, _ := json.Marshal(d.Probe)
@@ -218,10 +266,58 @@ func syncChildren(tx *gorm.DB, sourceID uint, d Doc) error {
 		return err
 	}
 	os := make([]store.Output, len(d.Outputs))
+	wantedOutputs := make(map[string]bool, len(d.Outputs))
 	for i, o := range d.Outputs {
 		os[i] = store.Output{SourceID: sourceID, Name: o.Name, Template: o.Template, Position: i}
+		wantedOutputs[o.Name] = true
 	}
-	return sync(tx, oldO, os, func(o store.Output) string { return o.Name }, func(o *store.Output, id uint) { o.ID = id }, func(o store.Output) uint { return o.ID })
+	hasRemovedOutput := false
+	for _, o := range oldO {
+		if !wantedOutputs[o.Name] {
+			hasRemovedOutput = true
+			break
+		}
+	}
+	if err := sync(tx, oldO, os, func(o store.Output) string { return o.Name }, func(o *store.Output, id uint) { o.ID = id }, func(o store.Output) uint { return o.ID }); err != nil {
+		return err
+	}
+	if hasRemovedOutput {
+		if err := pruneBindingRenames(tx, sourceID, wantedOutputs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func pruneBindingRenames(tx *gorm.DB, sourceID uint, validOutputs map[string]bool) error {
+	var bindings []store.Binding
+	if err := tx.Where("source_id = ?", sourceID).Find(&bindings).Error; err != nil {
+		return err
+	}
+	for _, b := range bindings {
+		var rename map[string]string
+		if err := json.Unmarshal([]byte(b.Rename), &rename); err != nil || len(rename) == 0 {
+			continue
+		}
+		changed := false
+		for k := range rename {
+			if !validOutputs[k] {
+				delete(rename, k)
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		raw, err := json.Marshal(rename)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&store.Binding{}).Where("id = ?", b.ID).Update("rename", string(raw)).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sync 让表里的子记录和 want 一致：同名的沿用原 ID 更新，新的插入，多余的删除。

@@ -191,3 +191,145 @@ func TestNormalizeBarkURL(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectsHTMLAndInvalidJSON200Responses(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/html"):
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><body>502 Bad Gateway</body></html>"))
+		case strings.HasPrefix(r.URL.Path, "/empty-json"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasPrefix(r.URL.Path, "/bark-err"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":400,"message":"invalid device key"}`))
+		}
+	}))
+	defer ts.Close()
+	ctx := context.Background()
+	m := Message{Event: "test", Title: "标题", Body: "正文", At: time.Now()}
+
+	if err := Send(ctx, nil, KindBark, Config{Server: ts.URL + "/html", DeviceKey: "dk"}, m); err == nil {
+		t.Error("Bark 收到 HTTP 200 HTML 错页不应判为成功")
+	}
+	if err := Send(ctx, nil, KindBark, Config{Server: ts.URL + "/empty-json", DeviceKey: "dk"}, m); err == nil {
+		t.Error("Bark 收到缺少 code=200 的空 JSON 不应判为成功")
+	}
+	if err := Send(ctx, nil, KindBark, Config{Server: ts.URL + "/bark-err", DeviceKey: "dk"}, m); err == nil || !strings.Contains(err.Error(), "400") {
+		t.Errorf("Bark 业务错误应报错：%v", err)
+	}
+	if err := Send(ctx, nil, KindTelegram, Config{APIBase: ts.URL + "/html", BotToken: "1:a", ChatID: "1"}, m); err == nil {
+		t.Error("Telegram 收到 HTTP 200 HTML 错页不应判为成功")
+	}
+	if err := Send(ctx, nil, KindTelegram, Config{APIBase: ts.URL + "/empty-json", BotToken: "1:a", ChatID: "1"}, m); err == nil {
+		t.Error("Telegram 收到缺少 ok=true 的空 JSON 不应判为成功")
+	}
+}
+
+func TestAdminURLLinksAndShutdownWait(t *testing.T) {
+	if err := ValidateAdminURL("https://ferry.example.com/"); err != nil {
+		t.Fatalf("合法 admin_url 校验失败：%v", err)
+	}
+	if err := ValidateAdminURL("ftp://ferry.example.com"); err == nil {
+		t.Error("非法协议 admin_url 应报错")
+	}
+
+	const adminBase = "https://ferry.example.com/"
+	cases := []struct {
+		ev       events.Event
+		wantLink string
+	}{
+		{
+			ev:       events.Event{Type: events.ValuePendingReview, SourceID: 3, IdentityID: 9, SourceName: "九号"},
+			wantLink: "https://ferry.example.com/sources/3?identity=9",
+		},
+		{
+			ev:       events.Event{Type: events.PushFailed, SourceID: 3, DestinationID: 5, SourceName: "九号", Detail: "连接失败"},
+			wantLink: "https://ferry.example.com/destinations/5",
+		},
+		{
+			ev:       events.Event{Type: events.ValueExpiring, SourceID: 3, IdentityID: 9, SourceName: "九号"},
+			wantLink: "https://ferry.example.com/sources/3?identity=9",
+		},
+		{
+			ev:       events.Event{Type: events.ValueInvalid, SourceID: 3, IdentityID: 9, SourceName: "九号", Detail: "检测未通过"},
+			wantLink: "https://ferry.example.com/sources/3?identity=9",
+		},
+		{
+			ev:       events.Event{Type: events.MitmChanged, SubscriptionID: 7, Subject: "iPhone"},
+			wantLink: "https://ferry.example.com/subscriptions/7",
+		},
+		{
+			ev:       events.Event{Type: events.MitmChanged, SubscriptionID: 7, Subject: "iPhone", Link: "surge:///install-module?url=x"},
+			wantLink: "surge:///install-module?url=x",
+		},
+	}
+	for _, tc := range cases {
+		m := FormatWithAdminURL(tc.ev, adminBase)
+		if m.Link != tc.wantLink {
+			t.Errorf("事件 %s Link = %q，期望 %q", tc.ev.Type, m.Link, tc.wantLink)
+		}
+	}
+
+	// 验证 Dispatch 从 settings 表读取 network.admin_url，以及 OnEvent + Wait 优雅等待在途发送完成。
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var gotLink string
+	var linkMu sync.Mutex
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload Message
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		linkMu.Lock()
+		gotLink = payload.Link
+		linkMu.Unlock()
+		close(entered)
+		<-release
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	st, err := store.Open(config.Database{Driver: config.DriverSQLite, DSN: filepath.Join(t.TempDir(), "notify.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	_ = st.Migrate()
+	st.DB.Save(&store.Setting{Key: SettingAdminURL, Value: adminBase, UpdatedAt: time.Now()})
+	ch := store.Channel{Name: "wh", Kind: KindWebhook, Config: "x", Enabled: true}
+	st.DB.Create(&ch)
+	st.DB.Create(&store.NotifyRule{
+		Name: "invalid", Events: `["value.invalid"]`, SourceKeys: `[]`, ChannelIDs: `[` + itoa(ch.ID) + `]`, Enabled: true,
+	})
+
+	svc := &Service{
+		DB:      st.DB,
+		Decrypt: func(store.Channel) (Config, error) { return Config{URL: ts.URL}, nil },
+	}
+	svc.OnEvent(events.Event{Type: events.ValueInvalid, SourceID: 2, IdentityID: 4, SourceName: "九号", Detail: "已失效"})
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待后台通知请求进入超时")
+	}
+
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelShort()
+	if err := svc.Wait(shortCtx); err == nil {
+		t.Error("在途通知未结束时 Wait 应超时返回错误")
+	}
+
+	close(release)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelWait()
+	if err := svc.Wait(waitCtx); err != nil {
+		t.Fatalf("放行后 Wait 应正常返回：%v", err)
+	}
+	linkMu.Lock()
+	defer linkMu.Unlock()
+	if gotLink != "https://ferry.example.com/sources/2?identity=4" {
+		t.Errorf("通知直达链接 = %q，期望 https://ferry.example.com/sources/2?identity=4", gotLink)
+	}
+}

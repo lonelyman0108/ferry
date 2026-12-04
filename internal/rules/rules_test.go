@@ -87,6 +87,9 @@ func TestValidate(t *testing.T) {
 	badMatchers := []Matcher{
 		{Host: ""}, {Host: "*."}, {Host: "a.*.com"}, {Host: "https://a.com"}, {Host: "a.com:443"},
 		{Host: ".a.com"}, {Host: "a.com", PathRegex: "("}, {Host: "a.com", PathRegex: "^/a{1,3}"}, {Host: "a.com", PathRegex: "^/a b"},
+		{Host: "a.com", PathRegex: "(?i)^/api/"}, {Host: "a.com", PathRegex: "(?s)^/api/.*"},
+		{Host: "a.com", PathRegex: "(?m)^/api/"}, {Host: "a.com", PathRegex: "(?U)^/api/+"},
+		{Host: "a.com", PathRegex: "(?-i)^/api/"}, {Host: "a.com", PathRegex: "^/api/(?i:sign)$"},
 	}
 	for _, m := range badMatchers {
 		if m.Validate() == nil {
@@ -96,10 +99,51 @@ func TestValidate(t *testing.T) {
 	badFields := []Field{
 		{In: "nowhere", Path: "x"}, {In: InHeader}, {In: InRegex, Path: "abc", RegexOn: RegexOnURL},
 		{In: InRegex, Path: "(a", RegexOn: RegexOnURL}, {In: InRegex, Path: "(a)"},
+		{In: InRegex, Path: "(?i)token=(\\w+)", RegexOn: RegexOnBody},
+		{In: InRegex, Path: "(?P<tok>\\w+)", RegexOn: RegexOnBody},
 	}
 	for _, f := range badFields {
 		if f.Validate() == nil {
 			t.Errorf("取值规则 %+v 应当不合法", f)
+		}
+	}
+}
+
+func TestValidateJSRegex(t *testing.T) {
+	valid := []string{
+		`^/portal/api/(?:alpha|beta)/sign$`,
+		`/u/(\d+)/`,
+		`token: ([\w-]+)`,
+		`\(?i\)`,
+		`[(?i)]`,
+		`[]a(?i)]`,
+		`[^](?i)]`,
+		`^/a[:digit:]`,
+		`^/a\x2Cb\x20c$`,
+	}
+	for _, pat := range valid {
+		if err := ValidateJSRegex(pat); err != nil {
+			t.Errorf("ValidateJSRegex(%q) 应当通过，实际报错：%v", pat, err)
+		}
+	}
+	invalid := []string{
+		`(?i)^/api/`,
+		`(?s)token=(.+)`,
+		`(?m)^token=(.+)`,
+		`(?U)token=(.+)`,
+		`(?-i)token=(.+)`,
+		`(?i:token)=(\w+)`,
+		`(?P<tok>\w+)`,
+		`\A/api/`,
+		`/api/\z`,
+		`\p{L}+`,
+		`[[:digit:]]+`,
+		`\x{20}`,
+		`\Qliteral\E`,
+	}
+	for _, pat := range invalid {
+		if err := ValidateJSRegex(pat); err == nil {
+			t.Errorf("ValidateJSRegex(%q) 应当拒绝", pat)
 		}
 	}
 }

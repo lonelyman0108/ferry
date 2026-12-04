@@ -41,13 +41,14 @@ const (
 
 // 默认值与上限。
 const (
-	DefaultMergeWindow = 60
-	DefaultMinInterval = 60
-	maxMergeWindow     = 3600
-	maxMinInterval     = 86400
-	maxMatchers        = 20
-	maxFields          = 50
-	maxOutputs         = 20
+	DefaultMergeWindow    = 60
+	DefaultMinInterval    = 60
+	maxMergeWindow        = 3600
+	maxMinInterval        = 86400
+	maxProbeIntervalHours = 720
+	maxMatchers           = 20
+	maxFields             = 50
+	maxOutputs            = 20
 	// MaxIconBytes 是自定义图标解码后的上限。
 	MaxIconBytes = 64 << 10
 )
@@ -65,14 +66,17 @@ type Doc struct {
 	MergeWindow   *int   `json:"merge_window,omitempty"`
 	Notify        string `json:"notify,omitempty"`
 	MinInterval   *int   `json:"min_interval,omitempty"`
-	Debug         bool   `json:"debug,omitempty"`
+	// Debug 已废弃且不再持久化或下发，仅临时保留以兼容旧表单提交。
+	Debug bool `json:"debug,omitempty"`
 	// Review 为 manual 时新值要人工审核才生效。
 	Review string `json:"review,omitempty"`
 	// Probe 是可选的主动探测，批次关闭时用新值请求一次目标服务确认有效。
-	Probe    *probe.Spec  `json:"probe,omitempty"`
-	Matchers []MatcherDoc `json:"matchers"`
-	Fields   []FieldDoc   `json:"fields"`
-	Outputs  []OutputDoc  `json:"outputs,omitempty"`
+	Probe *probe.Spec `json:"probe,omitempty"`
+	// ProbeIntervalHours 是可选的定期有效性检测间隔（小时），为 0 表示不自动定期检测。
+	ProbeIntervalHours int          `json:"probe_interval_hours,omitempty"`
+	Matchers           []MatcherDoc `json:"matchers"`
+	Fields             []FieldDoc   `json:"fields"`
+	Outputs            []OutputDoc  `json:"outputs,omitempty"`
 }
 
 // MatcherDoc 是一条请求匹配规则。
@@ -230,6 +234,9 @@ func (d *Doc) Validate() error {
 	if *d.MinInterval < 0 || *d.MinInterval > maxMinInterval {
 		add("min_interval", "应在 0 到 %d 秒之间", maxMinInterval)
 	}
+	if d.ProbeIntervalHours < 0 || d.ProbeIntervalHours > maxProbeIntervalHours {
+		add("probe_interval_hours", "应在 0 到 %d 小时之间", maxProbeIntervalHours)
+	}
 
 	if len(d.Matchers) == 0 || len(d.Matchers) > maxMatchers {
 		add("matchers", "需 1 到 %d 条", maxMatchers)
@@ -243,6 +250,12 @@ func (d *Doc) Validate() error {
 			add(at+".name", "%q 与其他匹配规则重名", m.Name)
 		}
 		matchers[m.Name] = true
+		if len(m.Host) > 255 {
+			add(at+".host", "不能超过 255 个字节")
+		}
+		if len(m.Path) > 512 {
+			add(at+".path", "不能超过 512 个字节")
+		}
 		if err := (rules.Matcher{Host: m.Host, PathRegex: m.Path, Method: m.Method}).Validate(); err != nil {
 			nested(at, err)
 		}
@@ -267,6 +280,15 @@ func (d *Doc) Validate() error {
 		}
 		fields[f.Key] = true
 		fieldKeys = append(fieldKeys, f.Key)
+		if len(f.Name) > 128 {
+			add(at+".name", "不能超过 128 个字节")
+		}
+		if len(f.Path) > 512 {
+			add(at+".path", "不能超过 512 个字节")
+		}
+		if len(f.Pattern) > 512 {
+			add(at+".pattern", "不能超过 512 个字节")
+		}
 		if f.Matcher != "" && !matchers[f.Matcher] {
 			add(at+".matcher", "匹配规则 %q 不存在", f.Matcher)
 		}

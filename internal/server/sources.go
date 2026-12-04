@@ -165,11 +165,30 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, viewSource(x, s.loadRepoMap(r.Context())))
 }
 
+// checkSourcePolicy 用 sourcecheck.Check 校验来源定义的安全与兼容性硬规则；违规时写入 400 与 problems 并返回 false。
+func checkSourcePolicy(w http.ResponseWriter, d source.Doc) bool {
+	rep := sourcecheck.Check(d)
+	if !rep.HasViolations() {
+		return true
+	}
+	problems := make([]source.Problem, 0, len(rep.Violations))
+	details := make([]string, 0, len(rep.Violations))
+	for _, v := range rep.Violations {
+		problems = append(problems, source.Problem{Path: v.Path, Message: v.Message})
+		details = append(details, v.String())
+	}
+	writeJSON(w, http.StatusBadRequest, errorBody{Error: "来源定义未通过安全与兼容性校验", Details: details, Problems: problems})
+	return false
+}
+
 // createSource 校验并保存新来源，成功后写审计并返回 201。
 func (s *Server) createSource(w http.ResponseWriter, r *http.Request, d source.Doc, action string) {
 	d.Normalize()
 	if err := d.Validate(); err != nil {
 		s.writeSourceError(w, r, err)
+		return
+	}
+	if !checkSourcePolicy(w, d) {
 		return
 	}
 	x, err := source.Create(r.Context(), s.store().DB, d)
@@ -270,15 +289,6 @@ func (s *Server) tryFetchSiblingIcon(ctx context.Context, sourceURL string) stri
 	client, err := s.githubClient(ctx, 4*time.Second)
 	if err != nil {
 		return ""
-	}
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("重定向次数过多")
-		}
-		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-			return errors.New("不允许跳转到非 HTTP(S) 协议")
-		}
-		return nil
 	}
 	for _, ext := range []string{".svg", ".png", ".webp", ".jpg", ".jpeg"} {
 		mime, ok := source.IconMIMEByExt(ext)
@@ -601,10 +611,9 @@ func (s *Server) handleImportSource(w http.ResponseWriter, r *http.Request) {
 				out.Results = append(out.Results, res)
 				continue
 			}
-			if orig.RepoID == nil && existing.OriginRepoID != nil {
-				orig.RepoID = existing.OriginRepoID
-				orig.RepoURL = existing.OriginRepoURL
-				orig.Path = existing.OriginPath
+			// 通过手工粘贴或本地文件覆盖导入（无仓库出处）时，清除已失效的仓库出处与版本号记录。
+			if item.Origin == nil {
+				orig = source.Origin{}
 			}
 			updated, uerr := source.Update(r.Context(), s.store().DB, existing.ID, d)
 			if uerr != nil {
@@ -649,6 +658,9 @@ func (s *Server) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
 	d.Normalize()
 	if err := d.Validate(); err != nil {
 		s.writeSourceError(w, r, err)
+		return
+	}
+	if !checkSourcePolicy(w, d) {
 		return
 	}
 	x, err := source.Update(r.Context(), s.store().DB, id, d)

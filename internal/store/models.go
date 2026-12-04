@@ -72,11 +72,12 @@ type Source struct {
 	// NotifyMode 是手机端通知时机：always、first、changed。
 	NotifyMode     string `gorm:"size:16;not null"`
 	MinIntervalSec int    `gorm:"not null"`
-	Debug          bool   `gorm:"not null"`
 	// ReviewMode 为 manual 时新值要人工审核才生效，默认 auto。
 	ReviewMode string `gorm:"size:16;not null;default:auto"`
 	// Probe 是主动探测配置（JSON），为空表示不探测。
 	Probe string `gorm:"type:text"`
+	// ProbeIntervalHours 是定期有效性检测间隔（小时），为 0 表示不自动定期检测。
+	ProbeIntervalHours int `gorm:"not null;default:0"`
 	// OriginRepoID 是导入该来源时所属的仓库 ID；手动新建或单链接导入时为空。
 	OriginRepoID *uint `gorm:"index"`
 	// OriginRepoURL 是导入该来源时的仓库地址或在线链接。
@@ -214,13 +215,24 @@ type TransportNonce struct {
 	ExpiresAt time.Time `gorm:"not null;index"`
 }
 
+// 身份最近一次有效性检测的状态。
+const (
+	ProbeStatusValid   = "valid"
+	ProbeStatusInvalid = "invalid"
+	ProbeStatusError   = "error"
+)
+
 // Identity 是来源下的一个身份，Key 来自来源的身份字段；没有身份字段时为 default。
 type Identity struct {
-	ID         uint      `gorm:"primaryKey"`
-	SourceID   uint      `gorm:"not null;uniqueIndex:idx_identity_source_key"`
-	Key        string    `gorm:"size:255;not null;uniqueIndex:idx_identity_source_key"`
-	LastSeenAt time.Time `gorm:"not null"`
-	CreatedAt  time.Time
+	ID             uint   `gorm:"primaryKey"`
+	SourceID       uint   `gorm:"not null;uniqueIndex:idx_identity_source_key"`
+	Key            string `gorm:"size:255;not null;uniqueIndex:idx_identity_source_key"`
+	Note           string `gorm:"size:128;not null;default:''"`
+	ProbeStatus    string `gorm:"size:16;not null;default:''"`
+	ProbeCheckedAt *time.Time
+	ProbeMessage   string    `gorm:"size:255;not null;default:''"`
+	LastSeenAt     time.Time `gorm:"not null"`
+	CreatedAt      time.Time
 }
 
 // 批次状态。

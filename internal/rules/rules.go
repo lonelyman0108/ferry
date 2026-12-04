@@ -6,6 +6,7 @@ package rules
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // 取值位置。
@@ -73,6 +75,107 @@ func Invalid(part, format string, args ...any) error {
 	return &PartError{Part: part, Err: fmt.Errorf(format, args...)}
 }
 
+// ValidateJSRegex 检查正则是否兼容移动端 ES2015 的 new RegExp，拒绝 Go RE2 独有的语法。
+func ValidateJSRegex(pattern string) error {
+	if _, err := regexp.Compile(pattern); err != nil {
+		return fmt.Errorf("正则表达式语法错误：%w", err)
+	}
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c == '\\' {
+			if i+1 >= len(pattern) {
+				break
+			}
+			next := pattern[i+1]
+			switch next {
+			case 'p', 'P':
+				return fmt.Errorf("不支持 Unicode 属性类 \\%c{...}，移动端 ES2015 正则引擎不兼容", next)
+			case 'Q', 'E':
+				return fmt.Errorf("不支持 Go 独有字面量转义 \\%c，移动端 ES2015 正则引擎不兼容", next)
+			case 'x':
+				if i+2 < len(pattern) && pattern[i+2] == '{' {
+					return errors.New("不支持带花括号的十六进制转义 \\x{...}，请改用 \\xHH 或 \\uHHHH")
+				}
+			case 'A', 'z':
+				if !inClass {
+					return fmt.Errorf("不支持 Go 独有锚点 \\%c，请改用 ^ 或 $", next)
+				}
+			}
+			i++
+			continue
+		}
+		if inClass {
+			if cls, ok := posixClassAt(pattern, i); ok {
+				return fmt.Errorf("不支持 POSIX 字符类 %s，移动端 ES2015 正则引擎不兼容", cls)
+			}
+			if c == ']' {
+				inClass = false
+			}
+			continue
+		}
+		if c == '[' {
+			inClass = true
+			// 字符类开头紧跟的 ] 或 ^] 属于字面字符，不是闭合符。
+			if i+1 < len(pattern) && pattern[i+1] == '^' {
+				i++
+			}
+			if i+1 < len(pattern) && pattern[i+1] == ']' {
+				i++
+			}
+			continue
+		}
+		if c == '(' && i+1 < len(pattern) && pattern[i+1] == '?' {
+			if i+2 >= len(pattern) {
+				return errors.New("不支持不完整的分组语法 (?")
+			}
+			switch pattern[i+2] {
+			case ':':
+				// (?:...) 非捕获分组在 Go RE2 与 ES2015 中均受支持。
+			case 'P':
+				return errors.New("不支持命名捕获组 (?P<...>)，移动端 ES2015 正则引擎不兼容")
+			default:
+				end := i + 2
+				for end < len(pattern) && pattern[end] != ')' && pattern[end] != ':' {
+					end++
+				}
+				token := pattern[i:min(end+1, len(pattern))]
+				return fmt.Errorf("不支持正则内联标志 %s，移动端 ES2015 正则引擎不兼容", token)
+			}
+		}
+	}
+	return nil
+}
+
+func posixClassAt(s string, i int) (string, bool) {
+	if i+4 >= len(s) || s[i] != '[' || s[i+1] != ':' {
+		return "", false
+	}
+	j := i + 2
+	if s[j] == '^' {
+		j++
+	}
+	start := j
+	for j < len(s) && 'a' <= s[j] && s[j] <= 'z' {
+		j++
+	}
+	if j > start && j+1 < len(s) && s[j] == ':' && s[j+1] == ']' {
+		return s[i : j+2], true
+	}
+	return "", false
+}
+
+func compileRuleRegex(pattern string) (*regexp.Regexp, error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateJSRegex(pattern); err != nil {
+		return nil, err
+	}
+	return re, nil
+}
+
 // Validate 检查匹配规则本身是否合法。返回的错误是 *PartError，指向 host 或 path。
 func (m Matcher) Validate() error {
 	h := strings.TrimPrefix(m.Host, "*.")
@@ -82,6 +185,9 @@ func (m Matcher) Validate() error {
 	if m.PathRegex != "" {
 		if _, err := regexp.Compile(m.PathRegex); err != nil {
 			return Invalid("path", "路径正则不合法：%w", err)
+		}
+		if err := ValidateJSRegex(m.PathRegex); err != nil {
+			return Invalid("path", "路径正则不兼容移动端 JavaScript：%w", err)
 		}
 		// 订阅里 Surge 用逗号、Loon 用空格分隔参数，正则里出现它们会让订阅解析出错。
 		if strings.ContainsAny(m.PathRegex, ", \t") {
@@ -102,6 +208,9 @@ func (f Field) Validate() error {
 		re, err := regexp.Compile(f.Path)
 		if err != nil {
 			return Invalid("path", "读取正则不合法：%w", err)
+		}
+		if err := ValidateJSRegex(f.Path); err != nil {
+			return Invalid("path", "读取正则不兼容移动端 JavaScript：%w", err)
 		}
 		if re.NumSubexp() < 1 {
 			return Invalid("path", "读取正则至少需要一个捕获组")
@@ -135,7 +244,7 @@ func (m Matcher) Match(r Request) bool {
 	if m.PathRegex == "" {
 		return true
 	}
-	re, err := regexp.Compile(m.PathRegex)
+	re, err := compileRuleRegex(m.PathRegex)
 	if err != nil {
 		return false
 	}
@@ -170,13 +279,16 @@ func (f Field) Extract(r Request) (value string, ok bool, err error) {
 	case InCookie:
 		for _, line := range r.Headers.Values("Cookie") {
 			cookies, err := http.ParseCookie(line)
-			if err != nil {
+			if err == nil {
+				for _, c := range cookies {
+					if c.Name == f.Path {
+						return c.Value, true, nil
+					}
+				}
 				continue
 			}
-			for _, c := range cookies {
-				if c.Name == f.Path {
-					return c.Value, true, nil
-				}
+			if v, ok := extractCookieTolerant(line, f.Path); ok {
+				return v, true, nil
 			}
 		}
 		return "", false, nil
@@ -185,21 +297,17 @@ func (f Field) Extract(r Request) (value string, ok bool, err error) {
 		if err != nil {
 			return "", false, nil
 		}
-		q := u.Query()
-		if !q.Has(f.Path) {
-			return "", false, nil
-		}
-		return q.Get(f.Path), true, nil
+		q := parseQueryTolerant(u.RawQuery)
+		v, ok := q[f.Path]
+		return v, ok, nil
 	case InBodyJSON:
 		return jsonPath(r.Body, f.Path)
 	case InBodyForm:
-		q, err := url.ParseQuery(string(r.Body))
-		if err != nil || !q.Has(f.Path) {
-			return "", false, nil
-		}
-		return q.Get(f.Path), true, nil
+		q := parseQueryTolerant(string(r.Body))
+		v, ok := q[f.Path]
+		return v, ok, nil
 	case InRegex:
-		re, err := regexp.Compile(f.Path)
+		re, err := compileRuleRegex(f.Path)
 		if err != nil {
 			return "", false, err
 		}
@@ -214,6 +322,52 @@ func (f Field) Extract(r Request) (value string, ok bool, err error) {
 		return m[1], true, nil
 	}
 	return "", false, fmt.Errorf("不支持的读取位置 %q", f.In)
+}
+
+// parseQueryTolerant 逐项解析 a=1&b=2 形式的查询串或表单正文，与 ferry.js 的 parseQuery 保持一致：
+// 仅按 & 拆段，允许值中包含未编码分号；单项百分号解码失败或产生非法 UTF-8 时跳过该项，不影响其他键。
+func parseQueryTolerant(raw string) map[string]string {
+	out := make(map[string]string)
+	if raw == "" {
+		return out
+	}
+	for _, part := range strings.Split(raw, "&") {
+		if part == "" {
+			continue
+		}
+		rawKey, rawVal, hasEq := strings.Cut(part, "=")
+		k, err := url.QueryUnescape(rawKey)
+		if err != nil || !utf8.ValidString(k) {
+			continue
+		}
+		v := ""
+		if hasEq {
+			v, err = url.QueryUnescape(rawVal)
+			if err != nil || !utf8.ValidString(v) {
+				continue
+			}
+		}
+		if _, exists := out[k]; !exists {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// extractCookieTolerant 在 http.ParseCookie 因同行其他非法项失败时回退，按分号拆分匹配，与 ferry.js 语义一致。
+func extractCookieTolerant(line, name string) (string, bool) {
+	for _, part := range strings.Split(line, ";") {
+		p := strings.TrimSpace(part)
+		eq := strings.IndexByte(p, '=')
+		if eq > 0 && p[:eq] == name {
+			v := p[eq+1:]
+			if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+				v = v[1 : len(v)-1]
+			}
+			return v, true
+		}
+	}
+	return "", false
 }
 
 // jsonPath 按点路径取 JSON 里的值，数组用数字下标（如 data.list.0.id）。

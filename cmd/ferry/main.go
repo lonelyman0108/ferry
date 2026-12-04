@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/lonelyman0108/ferry/internal/buildinfo"
 	"github.com/lonelyman0108/ferry/internal/config"
+	"github.com/lonelyman0108/ferry/internal/ghnet"
 	"github.com/lonelyman0108/ferry/internal/server"
 	"github.com/lonelyman0108/ferry/internal/store"
 )
@@ -99,9 +101,36 @@ func serve(args []string) error {
 	}
 
 	srv := &http.Server{Addr: *addr, Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go app.RunWorkers(ctx)
+
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	var workerWG sync.WaitGroup
+	workerWG.Add(1)
+	go func() {
+		defer workerWG.Done()
+		app.RunWorkers(workerCtx)
+	}()
+
+	stopWorkers := func(waitCtx context.Context) {
+		cancelWorkers()
+		done := make(chan struct{})
+		go func() {
+			workerWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-waitCtx.Done():
+			slog.Warn("等待后台任务退出超时", "err", waitCtx.Err())
+		}
+		if waiter, ok := any(app).(interface{ Wait(context.Context) error }); ok {
+			if err := waiter.Wait(waitCtx); err != nil {
+				slog.Warn("等待在途通知退出超时", "err", err)
+			}
+		}
+		ghnet.CloseIdle()
+	}
 
 	errc := make(chan error, 1)
 	go func() {
@@ -111,13 +140,18 @@ func serve(args []string) error {
 
 	select {
 	case err := <-errc:
+		waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stopWorkers(waitCtx)
 		return err
-	case <-ctx.Done():
+	case <-sigCtx.Done():
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	stopWorkers(shutdownCtx)
+	if shutdownErr != nil && !errors.Is(shutdownErr, http.ErrServerClosed) {
+		return shutdownErr
 	}
 	return nil
 }

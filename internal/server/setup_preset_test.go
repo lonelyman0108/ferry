@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lonelyman0108/ferry/internal/auth"
 	"github.com/lonelyman0108/ferry/internal/config"
+	"github.com/lonelyman0108/ferry/internal/store"
 )
 
 func TestMaskDSN(t *testing.T) {
@@ -82,5 +84,63 @@ func TestSetupWithPreset(t *testing.T) {
 	}
 	if h.srv.cfg.MasterKey != key {
 		t.Error("应沿用环境变量里的主密钥")
+	}
+	// 初始化完成后自动签发管理员会话 Cookie，无需再次登录即可访问 /auth/me。
+	var me userView
+	if code := h.do("GET", "/api/v1/auth/me", nil, &me); code != 200 || me.Username != "admin" {
+		t.Errorf("初始化后应自动登录：code=%d me=%+v", code, me)
+	}
+}
+
+// 目标数据库已存在管理员时，初始化接口返回 409，且不覆写磁盘上的配置文件，也不切换运行时状态。
+func TestSetupExistingDBConflictDoesNotOverwriteConfig(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "existing.db")
+	st, err := store.Open(config.Database{Driver: config.DriverSQLite, DSN: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	hash, err := auth.HashPassword("password123")
+	if err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&store.User{Username: "oldadmin", PasswordHash: hash}).Error; err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	cfgPath := filepath.Join(dir, "ferry.yaml")
+	sentinel := "listen: \":8080\"\n# keep-intact\n"
+	if err := os.WriteFile(cfgPath, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newHarness(t, Options{ConfigPath: cfgPath})
+	origToken := h.srv.SetupToken()
+	code, _ := h.setup(map[string]any{
+		"database": map[string]string{"driver": "sqlite", "dsn": dbPath},
+		"admin":    admin("newpassword123"),
+	})
+	if code != 409 {
+		t.Fatalf("指向已有管理员的数据库应返回 409，实际 = %d", code)
+	}
+	gotCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotCfg) != sentinel {
+		t.Errorf("409 冲突时不应覆写磁盘配置文件：\n%s", gotCfg)
+	}
+	if h.srv.store() != nil {
+		t.Error("409 冲突时不应切换运行时数据库连接")
+	}
+	if h.srv.SetupToken() != origToken {
+		t.Error("409 冲突时不应清空初始化令牌")
 	}
 }

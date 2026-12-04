@@ -68,3 +68,46 @@ func TestNormalizeScriptURL(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeAndSanitizeName(t *testing.T) {
+	if got, err := NormalizeName("  iPhone 15  "); err != nil || got != "iPhone 15" {
+		t.Errorf("NormalizeName 合法输入 = %q, %v", got, err)
+	}
+	for _, bad := range []string{
+		"",
+		"   ",
+		strings.Repeat("a", 65),
+		"iPhone,15",
+		`My "Phone"`,
+		"iPhone\n[Script]",
+		"iPhone\r\n#!desc=hack",
+	} {
+		if _, err := NormalizeName(bad); err == nil {
+			t.Errorf("NormalizeName(%q) 应当报错", bad)
+		}
+	}
+
+	got := SanitizeName("  iPhone, \"Pro\"\r\n[Script]  ")
+	if strings.ContainsAny(got, ",\"\r\n") || got != "iPhone Pro [Script]" {
+		t.Errorf("SanitizeName = %q", got)
+	}
+
+	// InstallURL 对含逗号、双引号、换行的名称也应清理，避免破坏 QX rewrite_remote 字段或 Egern URL。
+	qx, err := InstallURL(QX, "Ferry, \"iPhone\"\n[Script]", "http://h/sub/tok/ferry.snippet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := url.QueryUnescape(strings.TrimPrefix(qx, "quantumult-x:///add-resource?remote-resource="))
+	var res map[string][]string
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("QX JSON 解析失败：%v (%s)", err, raw)
+	}
+	entry := res["rewrite_remote"][0]
+	wantPrefix := "http://h/sub/tok/ferry.snippet, tag=Ferry iPhone [Script], update-interval=86400"
+	if !strings.HasPrefix(entry, wantPrefix) {
+		t.Errorf("QX rewrite_remote = %q，期望前缀 %q", entry, wantPrefix)
+	}
+	if strings.ContainsAny(entry, "\"\r\n") {
+		t.Errorf("QX rewrite_remote 仍含非法字符：%q", entry)
+	}
+}

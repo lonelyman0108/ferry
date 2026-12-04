@@ -30,6 +30,30 @@ func TestURLPattern(t *testing.T) {
 			[]string{"https://jd.com/", "https://evil-jd.com/", "https://jd.com.evil.com/"}},
 		{"a.example.com", "/unanchored/",
 			[]string{"https://a.example.com/anything"}, nil},
+		{"a.example.com", "^/login|/profile",
+			[]string{"https://a.example.com/login", "https://a.example.com/profile"},
+			[]string{"https://evil.com/profile", "https://a.example.com/other", "https://a.example.com.evil.com/login"}},
+		{"a.example.com", "^/login|^/profile",
+			[]string{"https://a.example.com/login", "https://a.example.com/profile"},
+			[]string{"https://evil.com/profile", "https://a.example.com/other"}},
+		{"a.example.com", "^/login$|^/profile$",
+			[]string{"https://a.example.com/login", "https://a.example.com/login?x=1", "https://a.example.com/profile#top"},
+			[]string{"https://a.example.com/login2", "https://a.example.com/profile2", "https://evil.com/profile"}},
+		{"a.example.com", "^/api/(?:alpha|beta)$",
+			[]string{"https://a.example.com/api/alpha?k=1", "https://a.example.com/api/beta"},
+			[]string{"https://a.example.com/api/gamma", "https://evil.com/api/beta"}},
+		{"a.example.com", `^/price\$`,
+			[]string{"https://a.example.com/price$", "https://a.example.com/price$100"},
+			[]string{"https://a.example.com/price"}},
+		{"a.example.com", `^/trail\\$`,
+			[]string{`https://a.example.com/trail\`, `https://a.example.com/trail\?q=1`},
+			[]string{`https://a.example.com/trail\more`}},
+		{"a.example.com", `^/trail\\\$`,
+			[]string{`https://a.example.com/trail\$`, `https://a.example.com/trail\$more`},
+			[]string{`https://a.example.com/trail\`}},
+		{"a.example.com", "^/a|unanchored",
+			[]string{"https://a.example.com/a", "https://a.example.com/x/unanchored"},
+			[]string{"https://evil.com/unanchored", "https://a.example.comunanchored/"}},
 	}
 	for _, c := range cases {
 		p := URLPattern(c.host, c.path)
@@ -223,5 +247,36 @@ func TestGenerateSealed(t *testing.T) {
 	p.KID = "kid1234567890abc"
 	if _, err := Generate(p); err == nil {
 		t.Error("QX 不支持加密，应当报错")
+	}
+}
+
+func TestGenerateSanitizesName(t *testing.T) {
+	dirty := "iPhone, \"Pro\"\r\n#!arguments=evil\n[Script]\nbad=1"
+	for _, client := range Clients {
+		t.Run(client, func(t *testing.T) {
+			p := params(t, client)
+			p.Name = dirty
+			out, err := Generate(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(out)
+			if strings.Contains(text, "#!arguments=evil") && !strings.Contains(text, "Ferry · iPhone Pro #!arguments=evil") {
+				t.Fatalf("名称中的换行符不应注入新头部：\n%s", text)
+			}
+			firstLine := strings.SplitN(text, "\n", 2)[0]
+			if strings.ContainsAny(firstLine, ",\"\r") {
+				t.Errorf("首行标题仍含未清理字符：%q", firstLine)
+			}
+			if strings.Contains(text, "\nbad=1") {
+				t.Errorf("名称中的换行符注入了脚本行：\n%s", text)
+			}
+			if client == Stash || client == Egern {
+				var doc map[string]any
+				if err := yaml.Unmarshal(out, &doc); err != nil {
+					t.Fatalf("YAML 不合法：%v\n%s", err, text)
+				}
+			}
+		})
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 
 	"github.com/lonelyman0108/ferry/internal/source"
 )
@@ -63,11 +65,117 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
-// clientIP 返回连接的来源 IP，不读取可伪造的转发头。
-func clientIP(r *http.Request) string {
+// parseTrustedProxies 解析受信任反向代理的 IP 与 CIDR 网段列表，忽略无效条目。
+func parseTrustedProxies(raw []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, item := range raw {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			if p.Addr().Is4In6() {
+				bits := p.Bits() - 96
+				if bits < 0 {
+					bits = 0
+				}
+				p = netip.PrefixFrom(p.Addr().Unmap(), bits)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		if a, err := netip.ParseAddr(s); err == nil {
+			a = a.Unmap()
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	return out
+}
+
+func matchesProxyPrefixes(prefixes []netip.Prefix, addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// directIP 返回 TCP 连接的对端 IP，不读取任何转发头。
+func directIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+func (s *Server) trustedProxyList() []netip.Prefix {
+	s.mu.RLock()
+	proxies := s.trustedProxies
+	s.mu.RUnlock()
+	return proxies
+}
+
+func (s *Server) isTrustedProxy(remoteAddr string) bool {
+	proxies := s.trustedProxyList()
+	if len(proxies) == 0 {
+		return false
+	}
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return false
+	}
+	return matchesProxyPrefixes(proxies, addr)
+}
+
+// clientIP 返回请求来源 IP；仅当直连对端命中 trusted_proxies 时，才从右向左解析 X-Forwarded-For。
+func (s *Server) clientIP(r *http.Request) string {
+	direct := directIP(r)
+	proxies := s.trustedProxyList()
+	if len(proxies) == 0 {
+		return direct
+	}
+	peerAddr, err := netip.ParseAddr(strings.TrimSpace(direct))
+	if err != nil || !matchesProxyPrefixes(proxies, peerAddr) {
+		return direct
+	}
+	var addrs []netip.Addr
+	for _, hdr := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(hdr, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if a, err := netip.ParseAddr(part); err == nil {
+				addrs = append(addrs, a.Unmap())
+			}
+		}
+	}
+	if len(addrs) == 0 {
+		return direct
+	}
+	for i := len(addrs) - 1; i >= 0; i-- {
+		if !matchesProxyPrefixes(proxies, addrs[i]) {
+			return addrs[i].String()
+		}
+	}
+	return addrs[0].String()
+}
+
+// isHTTPS 判断请求是否经由 HTTPS 到达；仅当直连对端命中 trusted_proxies 时采信 X-Forwarded-Proto。
+func (s *Server) isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !s.isTrustedProxy(r.RemoteAddr) {
+		return false
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
