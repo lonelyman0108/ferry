@@ -13,6 +13,7 @@ import {
   ShieldAlertIcon,
 } from '@lucide/vue'
 import { computed, onMounted, reactive, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { api, errorText } from '@/api'
@@ -105,7 +106,7 @@ const selectedEntries = computed(() => {
   const list: { repo: Repo; item: RepoItem }[] = []
   for (const r of repos.value ?? []) {
     if (!r.enabled) continue
-    for (const it of r.items) {
+    for (const it of filteredItems(r)) {
       if (it.source && selectedKeys.value[itemID(r.id, it)]) {
         list.push({ repo: r, item: it })
       }
@@ -291,7 +292,7 @@ async function removeRepo(repo: Repo) {
       v-else-if="!repos.length"
       :icon="PackageSearchIcon"
       title="暂无来源仓库"
-      description="添加官方或第三方来源仓库后，即可浏览并批量导入来源规则。"
+      description="添加官方或第三方来源仓库后，可浏览并批量导入来源。"
     >
       <Button @click="openAddRepo"><PlusIcon /> 添加仓库</Button>
     </EmptyState>
@@ -318,9 +319,15 @@ async function removeRepo(repo: Repo) {
               <GlobeIcon class="size-3.5 shrink-0" />
               <span>该仓库非 GitHub 地址，直接连接拉取，不适用 GitHub 网络设置。</span>
             </div>
-            <p v-if="repo.last_error" class="text-destructive mt-1.5 text-xs break-words">
-              {{ repo.last_error }}
-            </p>
+            <div
+              v-if="repo.last_error"
+              class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
+            >
+              <p class="text-destructive break-words">{{ repo.last_error }}</p>
+              <Button as-child variant="outline" size="xs">
+                <RouterLink to="/settings/network">配置 GitHub 网络</RouterLink>
+              </Button>
+            </div>
           </div>
 
           <RowActions
@@ -441,11 +448,17 @@ async function removeRepo(repo: Repo) {
               </a>
               <div class="ml-auto flex items-center gap-2">
                 <Button
-                  v-if="item.status === 'update_available' && item.source && item.local_source"
+                  v-if="
+                    (item.status === 'update_available' || item.status === 'local_modified') &&
+                    item.source &&
+                    item.local_source
+                  "
+                  :variant="item.status === 'update_available' ? 'default' : 'outline'"
                   size="sm"
                   @click="openDiff(repo, item)"
                 >
-                  <GitCompareArrowsIcon /> 查看更新
+                  <GitCompareArrowsIcon />
+                  {{ item.status === 'update_available' ? '查看更新' : '查看差异' }}
                 </Button>
                 <Button
                   v-else-if="item.source"
@@ -478,7 +491,7 @@ async function removeRepo(repo: Repo) {
     <Alert class="border-warning/40 bg-warning/5">
       <AlertTriangleIcon class="text-warning size-4" />
       <AlertDescription class="text-xs leading-relaxed">
-        第三方仓库由外部维护者提供，其中的来源规则与有效性探测可能包含非预期域名。添加或导入前请核对匹配规则与探测地址。
+        第三方仓库由外部维护者提供，其中的来源规则与有效性检测可能包含非预期域名。添加或导入前请核对匹配规则与检测地址。
       </AlertDescription>
     </Alert>
 

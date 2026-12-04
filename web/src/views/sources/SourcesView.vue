@@ -90,12 +90,11 @@ async function load() {
 }
 onMounted(load)
 
-// 新建的来源保存后换成它的地址，编辑器随之按新 id 重新加载。
+// 新建的来源保存后进入详情并展开接入清单。
 async function onSaved(id: number) {
   await load()
-  // 新建的来源保存后进入它的详情，并打开接入清单。
-  if (props.editing === 'new' && id)
-    await router.replace({ path: `/sources/${id}`, query: { edit: 'setup' } })
+  if (props.editing === 'new' && id && route.path === '/sources/new')
+    await router.replace({ path: `/sources/${id}`, query: { setup: '1' } })
 }
 
 // 卡片上的启用开关：局部更新 enabled，并刷新总览与流向图缓存。
@@ -214,7 +213,7 @@ async function toggle(s: SourceSummary, enabled: boolean) {
         <button
           type="button"
           class="text-primary focus-visible:ring-ring/50 relative z-10 ml-auto flex items-center gap-0.5 rounded-sm outline-none hover:underline focus-visible:ring-3 max-md:-my-3.5 max-md:-mr-2 max-md:min-h-11 max-md:px-2"
-          @click.stop="router.push({ path: `/sources/${s.id}`, query: { edit: 'setup' } })"
+          @click.stop="router.push({ path: `/sources/${s.id}`, query: { setup: '1' } })"
         >
           接入清单<span class="sr-only">「{{ s.name }}」</span><ChevronRightIcon class="size-3.5" />
         </button>

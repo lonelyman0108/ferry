@@ -13,26 +13,21 @@ import {
   RefreshCwIcon,
   TriangleAlertIcon,
 } from '@lucide/vue'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { api, errorText } from '@/api'
 import BrandIcon from '@/components/BrandIcon.vue'
-import ChoiceCards from '@/components/ChoiceCards.vue'
 import DialogShell from '@/components/DialogShell.vue'
+import SubscriptionEditDialog from '@/components/dialogs/SubscriptionEditDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import FormField from '@/components/FormField.vue'
-import FormSection from '@/components/FormSection.vue'
-import HintText from '@/components/HintText.vue'
 import IconTile from '@/components/IconTile.vue'
 import ListRow from '@/components/ListRow.vue'
 import ListSkeleton from '@/components/ListSkeleton.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import RowActions from '@/components/RowActions.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
-import ToggleChips from '@/components/ToggleChips.vue'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -51,23 +46,11 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
-import { Switch } from '@/components/ui/switch'
 import { copyText, fmtAgo, fmtTime } from '@/format'
-import { useFormCheck } from '@/lib/form'
 import { icons } from '@/lib/icons'
+import type { Tone } from '@/lib/tone'
 import { useOverview } from '@/stores/overview'
-import {
-  clients,
-  supportsSealed,
-  type Endpoint,
-  type SourceSummary,
-  type Subscription,
-  type SubscriptionInput,
-  subscriptionStatus,
-} from '@/types'
+import type { Endpoint, SourceSummary, Subscription } from '@/types'
 
 import SubscriptionInstallDialog from './SubscriptionInstallDialog.vue'
 
@@ -75,41 +58,12 @@ const overview = useOverview()
 const list = ref<Subscription[] | null>(null)
 const endpoints = ref<Endpoint[]>([])
 const sources = ref<SourceSummary[]>([])
-const editing = ref<number | null>(null)
+const editingSub = ref<Subscription | null>(null)
 const showForm = ref(false)
 const installFor = ref<Subscription | null>(null)
-const busy = ref(false)
 
-function blank(): SubscriptionInput {
-  return {
-    name: '',
-    client: 'surge',
-    endpoint_id: endpoints.value[0]?.id ?? 0,
-    fallback_id: 0,
-    all_sources: false,
-    source_keys: [],
-    transport_mode: 'sealed',
-    script_url: '',
-  }
-}
-const form = reactive<SubscriptionInput>(blank())
-// QX 不支持加密，选它时自动改成明文。
-watch(
-  () => form.client,
-  (c) => {
-    if (!supportsSealed(c)) form.transport_mode = 'plain'
-  },
-)
-const sealedSwitch = computed({
-  get: () => form.transport_mode === 'sealed',
-  set: (v: boolean) => (form.transport_mode = v ? 'sealed' : 'plain'),
-})
 const endpointURL = (id: number | null) => endpoints.value.find((e) => e.id === id)?.base_url ?? ''
-const isHTTP = (id: number | null) => endpointURL(id).startsWith('http://')
-// 主地址是 http、又没有另填脚本地址时，脚本本身也走明文
-const scriptAtRisk = computed(() => isHTTP(form.endpoint_id) && !form.script_url.trim())
-
-const clientOptions = clients.map((c) => ({ ...c, brand: c.value }))
+const isHTTP = (id: number | null) => /^http:\/\//i.test(endpointURL(id))
 const endpointName = (id: number | null) => endpoints.value.find((e) => e.id === id)?.name ?? '—'
 const sourceName = (k: string) => sources.value.find((s) => s.key === k)?.name ?? k
 
@@ -145,69 +99,20 @@ onMounted(async () => {
     void router.replace({ query: { ...route.query, install: undefined, edit: undefined } })
 })
 
-const noEndpoints = '暂无访问地址，请在“系统设置”中添加'
-const formCheck = useFormCheck(() => ({
-  name: !form.name.trim() && '请填写名称',
-  endpoint_id: !form.endpoint_id && (endpoints.value.length ? '请选择主地址' : noEndpoints),
-  sources:
-    !form.all_sources &&
-    !form.source_keys.length &&
-    (sources.value.length
-      ? '请至少选择一个来源，或开启“包含全部来源”'
-      : '暂无来源，可开启“包含全部来源”'),
-}))
-
 function openCreate() {
-  formCheck.reset()
-  editing.value = null
-  Object.assign(form, blank())
+  editingSub.value = null
   showForm.value = true
 }
 
 function openEdit(s: Subscription) {
-  formCheck.reset()
-  editing.value = s.id
-  Object.assign(form, {
-    name: s.name,
-    client: s.client,
-    endpoint_id: s.endpoint_id,
-    fallback_id: s.fallback_id ?? 0,
-    all_sources: s.all_sources,
-    source_keys: [...s.source_keys],
-    transport_mode: s.transport.mode,
-    script_url: s.script_url,
-  })
+  editingSub.value = s
   showForm.value = true
 }
 
-const editingMode = computed(() => list.value?.find((x) => x.id === editing.value)?.transport.mode)
-const changedMode = computed(() => !!editingMode.value && editingMode.value !== form.transport_mode)
-
-const fallbackOptions = computed(() => endpoints.value.filter((e) => e.id !== form.endpoint_id))
-
 // 新建的订阅保存后直接打开安装引导。
-async function submit() {
-  if (!formCheck.ok()) return
-  busy.value = true
-  try {
-    const body = {
-      ...form,
-      fallback_id: form.fallback_id || null,
-      source_keys: form.all_sources ? [] : form.source_keys,
-    }
-    if (editing.value) {
-      await api.put(`/subscriptions/${editing.value}`, body)
-      toast.success('已保存')
-    } else {
-      installFor.value = (await api.post<Subscription>('/subscriptions', body)).data
-    }
-    showForm.value = false
-    await Promise.all([load(), overview.load()])
-  } catch (e) {
-    toast.error(errorText(e))
-  } finally {
-    busy.value = false
-  }
+async function onFormSaved(sub: Subscription, created: boolean) {
+  if (created) installFor.value = sub
+  await Promise.all([load(), overview.load()])
 }
 
 async function remove(s: Subscription) {
@@ -221,6 +126,14 @@ async function remove(s: Subscription) {
 }
 
 const sealed = (s: Subscription) => s.transport.mode === 'sealed'
+const awaitingKey = (s: Subscription) =>
+  sealed(s) && !!s.file_fetched_at && !s.transport.verified_at
+
+function primaryStatus(s: Subscription): { label: string; tone: Tone } {
+  if (awaitingKey(s)) return { label: '待填写密钥', tone: 'warning' }
+  if (s.status === 'connected') return { label: '已连通', tone: 'success' }
+  return { label: '未连通', tone: s.status === 'installed' ? 'info' : 'neutral' }
+}
 
 // 安装引导里刷新到的状态同步回列表。
 function onInstallUpdated(s: Subscription) {
@@ -344,17 +257,18 @@ async function rotateKey(s: Subscription) {
         ></template
       >
       <template #badges>
-        <StatusBadge :tone="subscriptionStatus[s.status].tone" dot>{{
-          subscriptionStatus[s.status].label
-        }}</StatusBadge>
+        <StatusBadge :tone="primaryStatus(s).tone" dot>{{ primaryStatus(s).label }}</StatusBadge>
         <StatusBadge v-if="s.outdated" tone="warning" :icon="RefreshCwIcon">待更新</StatusBadge>
-        <template v-if="sealed(s)">
-          <StatusBadge v-if="s.transport.verified_at" tone="success" :icon="LockIcon"
-            >加密传输</StatusBadge
-          >
-          <StatusBadge v-else tone="warning" :icon="LockIcon">待填写密钥</StatusBadge>
-        </template>
-        <StatusBadge v-else-if="isHTTP(s.endpoint_id)" tone="warning" :icon="LockOpenIcon"
+        <StatusBadge v-if="sealed(s) && s.transport.verified_at" tone="success" :icon="LockIcon"
+          >加密传输</StatusBadge
+        >
+        <StatusBadge v-else-if="sealed(s) && !awaitingKey(s)" tone="neutral" :icon="LockIcon"
+          >加密传输</StatusBadge
+        >
+        <StatusBadge
+          v-else-if="!sealed(s) && isHTTP(s.endpoint_id)"
+          tone="warning"
+          :icon="LockOpenIcon"
           >明文传输</StatusBadge
         >
       </template>
@@ -383,11 +297,14 @@ async function rotateKey(s: Subscription) {
           @remove="remove(s)"
         >
           <Button
-            :variant="s.outdated || s.status === 'not_installed' ? 'default' : 'outline'"
+            :variant="
+              s.outdated || awaitingKey(s) || s.status !== 'connected' ? 'default' : 'outline'
+            "
             size="sm"
             @click="installFor = s"
           >
-            <DownloadIcon /> {{ s.outdated ? '更新订阅' : '安装订阅' }}
+            <DownloadIcon />
+            {{ s.outdated ? '更新订阅' : awaitingKey(s) ? '填写密钥' : '安装订阅' }}
           </Button>
           <DropdownMenu :modal="false">
             <DropdownMenuTrigger as-child>
@@ -471,112 +388,11 @@ async function rotateKey(s: Subscription) {
     </AlertDialogContent>
   </AlertDialog>
 
-  <FormDialog
+  <SubscriptionEditDialog
     v-model:open="showForm"
-    :title="editing ? '编辑订阅' : '新建订阅'"
-    :description="editing ? form.name : '每台设备上的每个代理客户端对应一份订阅，令牌相互独立'"
-    :brand="form.client"
-    :icon="icons.subscription"
-    size="lg"
-    :busy="busy"
-    @submit="submit"
-  >
-    <FormSection title="基本" :cols="1">
-      <FormField label="名称" for="sub-name" :error="formCheck.errors.name">
-        <Input id="sub-name" v-model="form.name" placeholder="设备 · 客户端，如 iPhone · Surge" />
-      </FormField>
-      <FormField label="客户端">
-        <ChoiceCards v-model="form.client" :options="clientOptions" :cols="3" label="客户端" />
-      </FormField>
-    </FormSection>
-
-    <FormSection title="访问地址" description="设备拉取读取规则、回传登录态所用的地址">
-      <FormField
-        label="主地址"
-        for="sub-endpoint"
-        :hint="endpoints.length ? '' : noEndpoints"
-        :error="formCheck.errors.endpoint_id"
-      >
-        <NativeSelect id="sub-endpoint" v-model.number="form.endpoint_id" class="w-full">
-          <NativeSelectOption v-for="e in endpoints" :key="e.id" :value="e.id">{{
-            e.name
-          }}</NativeSelectOption>
-        </NativeSelect>
-      </FormField>
-      <FormField label="备用地址" for="sub-fallback" optional>
-        <NativeSelect id="sub-fallback" v-model.number="form.fallback_id" class="w-full">
-          <NativeSelectOption :value="0">无</NativeSelectOption>
-          <NativeSelectOption v-for="e in fallbackOptions" :key="e.id" :value="e.id">{{
-            e.name
-          }}</NativeSelectOption>
-        </NativeSelect>
-      </FormField>
-      <FormField
-        label="脚本地址"
-        for="sub-script"
-        optional
-        full
-        :hint="scriptAtRisk ? '' : '留空时使用主地址下的 /script/ferry.js'"
-      >
-        <Input
-          id="sub-script"
-          v-model="form.script_url"
-          placeholder="https://…/ferry.js"
-          class="font-mono"
-        />
-        <HintText v-if="scriptAtRisk" tone="warning">
-          主地址使用 http，脚本在传输过程中可能被篡改；建议填写 https 地址（与 Ferry 版本一致的
-          ferry.js）。
-        </HintText>
-      </FormField>
-    </FormSection>
-
-    <FormSection
-      title="传输加密"
-      :description="form.transport_mode === 'sealed' ? '已开启' : '未开启'"
-      :cols="1"
-    >
-      <Label class="font-normal"
-        ><Switch v-model="sealedSwitch" :disabled="!supportsSealed(form.client)" />
-        加密回传内容（访问地址为 http 时，内容也无法被读取或篡改）</Label
-      >
-      <HintText
-        v-if="!supportsSealed(form.client)"
-        :tone="isHTTP(form.endpoint_id) ? 'warning' : 'info'"
-      >
-        Quantumult X 不支持模块参数，无法配置传输密钥，仅支持明文传输；建议使用 https 访问地址。
-      </HintText>
-      <HintText v-else-if="form.transport_mode === 'sealed'">
-        保存后将打开安装引导，按步骤将传输密钥填入客户端的模块参数。
-      </HintText>
-      <HintText v-else-if="isHTTP(form.endpoint_id)" tone="warning">
-        主地址使用 http，未加密时同一网络中的其他设备可读取回传的登录态。
-      </HintText>
-      <HintText v-if="editing && changedMode">
-        切换传输方式后，需在客户端中重新安装订阅。
-      </HintText>
-    </FormSection>
-
-    <FormSection
-      title="来源范围"
-      :description="form.all_sources ? '全部来源' : `已选 ${form.source_keys.length} 个`"
-      :cols="1"
-    >
-      <Label class="font-normal"
-        ><Switch v-model="form.all_sources" /> 包含全部来源（含后续新增）</Label
-      >
-      <FormField
-        v-if="!form.all_sources"
-        :hint="sources.length ? '' : '暂无来源。开启“包含全部来源”后，新增的来源将自动纳入'"
-        :error="formCheck.errors.sources"
-      >
-        <ToggleChips
-          v-if="sources.length"
-          v-model="form.source_keys"
-          :options="sources.map((s) => ({ value: s.key, label: s.name }))"
-          label="来源"
-        />
-      </FormField>
-    </FormSection>
-  </FormDialog>
+    :subscription="editingSub"
+    :endpoints="endpoints"
+    :sources="sources"
+    @saved="onFormSaved"
+  />
 </template>

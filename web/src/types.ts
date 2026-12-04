@@ -52,6 +52,7 @@ export interface SourceDoc {
   debug?: boolean
   review?: string
   probe?: ProbeSpec
+  probe_interval_hours?: number
   matchers: MatcherDoc[]
   fields: FieldDoc[]
   outputs?: OutputDoc[]
@@ -311,6 +312,10 @@ export interface Identity {
   source_key: string
   source_name: string
   key: string
+  note?: string
+  probe_status?: string
+  probe_checked_at?: string | null
+  probe_message?: string
   last_seen_at: string
   created_at: string
   // 只在列表里有：待审核的版本数、当前值里最早的过期时间、推送状态（没有推送规则时没有）、最近推送成功的时间
@@ -319,6 +324,17 @@ export interface Identity {
   push_status?: PushState
   pushed_at?: string | null
   fields?: IdentityField[]
+  pushes?: IdentityPush[]
+}
+
+export type IdentityView = Identity
+export type IdentityPushView = IdentityPush
+
+export interface ProbeResult {
+  status: string
+  message: string
+  checked_at: string
+  duration_ms: number
 }
 
 export const versionStatus: Record<string, { label: string; tone: Tone }> = {
@@ -472,7 +488,9 @@ export const eventTypes: { value: string; label: string; tone: Tone }[] = [
   { value: 'value.pending_review', label: '新值待审核', tone: 'warning' },
   { value: 'push.failed', label: '推送失败', tone: 'danger' },
   { value: 'value.expiring', label: '登录态即将过期', tone: 'warning' },
+  { value: 'value.invalid', label: '登录态已失效', tone: 'danger' },
   { value: 'subscription.mitm_changed', label: '订阅待更新', tone: 'indigo' },
+  { value: 'repo.update_available', label: '仓库有新版本', tone: 'info' },
 ]
 
 export interface ApiToken {
@@ -526,6 +544,18 @@ export interface Batch {
   missing: string[]
 }
 
+export type BatchView = Batch
+
+// 服务端经由 SSE 推送的轻量非敏感事件，前端据此触发局部或快照刷新。
+export interface SSEEvent {
+  type: string
+  source_id?: number
+  identity_id?: number
+  subscription_id?: number
+  destination_id?: number
+  time: string
+}
+
 // 总览和侧栏角标用的数据，口径见后端 internal/server/overview.go。
 export interface OverviewAttention {
   pending_review: number
@@ -533,9 +563,13 @@ export interface OverviewAttention {
   push_retrying: number
   expiring: number
   expired: number
+  invalid: number
+  rejected: number
   collecting: number
+  awaiting_key: number
   never_connected: number
   outdated: number
+  repo_update: number
 }
 
 export interface OverviewCounts {
@@ -566,6 +600,7 @@ export interface OverviewSource {
   push_retrying: number
   expiring: number
   expired: number
+  invalid: number
   bindings: number
   // 各身份当前值里最早的过期时间
   expires_at: string | null
@@ -584,16 +619,21 @@ export type AttentionKind =
   | 'pending_review'
   | 'push_failed'
   | 'push_retrying'
+  | 'invalid'
   | 'expired'
   | 'expiring'
+  | 'rejected'
+  | 'awaiting_key'
   | 'outdated'
   | 'never_connected'
+  | 'repo_update'
 
 export interface AttentionItem {
   kind: AttentionKind
   severity: 'action' | 'notice'
   source_id?: number
   source_name?: string
+  source_description?: string
   identity_id?: number
   identity_key?: string
   field?: string
@@ -608,6 +648,10 @@ export interface AttentionItem {
   subscription_id?: number
   subscription_name?: string
   client?: string
+  repo_id?: number
+  repo_name?: string
+  current_version?: number
+  latest_version?: number
   error?: string
   attempts?: number
   at: string | null
@@ -650,11 +694,17 @@ export interface FlowBinding {
 }
 
 export interface Flow {
+  window_days: number
+  attention: OverviewAttention
+  counts: OverviewCounts
+  items: AttentionItem[]
   sources: OverviewSource[]
   devices: FlowDevice[]
   destinations: FlowDestination[]
   bindings: FlowBinding[]
 }
+
+export type FlowView = Flow
 
 // 来源详情一次取回的整条链路。
 export interface LaneIdentity extends Identity {
@@ -672,13 +722,17 @@ export interface Lane {
   origin?: SourceOrigin
   review: string
   probe: boolean
+  probe_interval_hours?: number
   identity_field: string
   identities: LaneIdentity[]
   bindings: LaneBinding[]
   devices: FlowDevice[]
+  batches: Batch[]
   items: AttentionItem[]
   recent: ActivityItem[]
 }
+
+export type LaneView = Lane
 
 // 记录页时间线上的一条：回传、审核、推送、通知。
 export interface ActivityItem {
@@ -758,6 +812,7 @@ export interface NetworkSettings {
   mode: NetworkMode
   mirror_prefix?: string
   proxy_url?: string
+  admin_url?: string
   presets: NetworkMirrorPreset[]
 }
 

@@ -29,15 +29,18 @@ import { commandOpen } from '@/lib/command'
 import { crumbTail } from '@/lib/crumb'
 import { navFor, navItems, pageFor } from '@/lib/nav'
 import { useAuth } from '@/stores/auth'
+import { useLive } from '@/stores/live'
 import { useOverview } from '@/stores/overview'
-
-import CloseOnNavigate from './closeOnNavigate'
 
 const auth = useAuth()
 const route = useRoute()
 
 const current = computed(() => navFor(route.path))
 const page = computed(() => pageFor(route.path))
+const routeTails: Record<string, string> = {
+  '/sources/new': '新建来源',
+  '/sources/import': '导入来源',
+}
 // 面包屑：导航项 › 子页面 › 详情。
 const crumbs = computed(() => {
   const out: { label: string; to?: string }[] = [
@@ -46,15 +49,17 @@ const crumbs = computed(() => {
   if (page.value && page.value.label !== current.value.label)
     out.push({ label: page.value.label, to: page.value.path })
   const base = page.value?.path ?? current.value.path
-  if (base !== '/' && route.path !== base) out.push({ label: crumbTail.value ?? '详情' })
+  if (base !== '/' && route.path !== base)
+    out.push({ label: routeTails[route.path] ?? crumbTail.value ?? '详情' })
   const last = out[out.length - 1]!
   if (route.path === last.to) delete last.to
   return out
 })
 
-// 导航角标：来源是待审核的值，订阅是待更新的，推送是推送异常。切换页面时刷新，另外每分钟刷新一次。
+// 导航角标：口径与收件箱一致，忽略后的提醒不计入角标；由实时事件流保持同步。
 // 角标本身对读屏隐藏，label 以 sr-only 文字写进链接，读出来是「来源，1 个待审核」。
 const overview = useOverview()
+const live = useLive()
 interface Badge {
   n: number
   label: string
@@ -62,21 +67,37 @@ interface Badge {
   dot: string
 }
 function badgeOf(path: string): Badge | null {
-  const a = overview.data?.attention
-  if (!a) return null
+  if (!overview.data) return null
+  const list = overview.visibleItems
   const warn = { tone: 'bg-warning/15 text-warning', dot: 'bg-warning' }
-  if (path === '/sources' && a.pending_review)
-    return { n: a.pending_review, label: `${a.pending_review} 个待审核`, ...warn }
-  if (path === '/subscriptions' && a.outdated)
-    return { n: a.outdated, label: `${a.outdated} 个待更新`, ...warn }
-  const push = a.push_failed + a.push_retrying
-  if (path === '/destinations' && push)
-    return {
-      n: push,
-      label: `${push} 个推送异常`,
-      tone: 'bg-destructive/12 text-destructive',
-      dot: 'bg-destructive',
-    }
+  const danger = { tone: 'bg-destructive/12 text-destructive', dot: 'bg-destructive' }
+  if (path === '/sources') {
+    const pending = list.filter((it) => it.kind === 'pending_review').length
+    const invalid = list.filter((it) => it.kind === 'invalid').length
+    const n = pending + invalid
+    if (!n) return null
+    const parts: string[] = []
+    if (pending) parts.push(`${pending} 个待审核`)
+    if (invalid) parts.push(`${invalid} 个已失效`)
+    return { n, label: parts.join('，'), ...(invalid ? danger : warn) }
+  }
+  if (path === '/subscriptions') {
+    const outdated = list.filter((it) => it.kind === 'outdated').length
+    const awaitingKey = list.filter((it) => it.kind === 'awaiting_key').length
+    const n = outdated + awaitingKey
+    if (!n) return null
+    const parts: string[] = []
+    if (outdated) parts.push(`${outdated} 个待更新`)
+    if (awaitingKey) parts.push(`${awaitingKey} 个待填写密钥`)
+    return { n, label: parts.join('，'), ...warn }
+  }
+  if (path === '/destinations') {
+    const failed = list.filter((it) => it.kind === 'push_failed').length
+    const retrying = list.filter((it) => it.kind === 'push_retrying').length
+    const n = failed + retrying
+    if (!n) return null
+    return { n, label: `${n} 个推送异常`, ...(failed ? danger : warn) }
+  }
   return null
 }
 const items = computed(() => navItems.map((m) => ({ ...m, badge: badgeOf(m.path) })))
@@ -84,12 +105,13 @@ const items = computed(() => navItems.map((m) => ({ ...m, badge: badgeOf(m.path)
 const tabItems = computed(() => items.value.filter((m) => m.path !== '/settings'))
 const inSettings = computed(() => current.value.path === '/settings')
 
-let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   void overview.load()
-  timer = setInterval(() => void overview.load(), 60_000)
+  live.start()
 })
-onUnmounted(() => clearInterval(timer))
+onUnmounted(() => {
+  live.stop()
+})
 watch(
   () => route.path,
   () => void overview.load(),
@@ -109,7 +131,6 @@ function skipToMain() {
       @click.prevent="skipToMain"
       >跳至主要内容</a
     >
-    <CloseOnNavigate />
     <CommandMenu />
     <!-- 宽屏可收窄成只显示图标（点顶栏按钮、拖侧栏边缘或按 Ctrl/⌘+B）；手机上用底部导航，不用侧栏 -->
     <Sidebar collapsible="icon">
@@ -280,7 +301,7 @@ function skipToMain() {
     <!-- 手机底部导航 -->
     <nav
       class="bg-background/95 fixed inset-x-0 bottom-0 z-20 grid grid-cols-5 border-t pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
-      aria-label="主导航"
+      aria-label="底部导航"
     >
       <router-link
         v-for="m in tabItems"

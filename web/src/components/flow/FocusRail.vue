@@ -39,14 +39,19 @@ function measure() {
   }
   const cur = pos(current.value.key)
   if (!cur) return
-  const out: { key: string; d: string; state: EdgeState }[] = []
   const all = [...groups.value.up, ...groups.value.down]
-  all.forEach((n, i) => {
-    const p = pos(n.key)
-    if (!p) return
-    const cx = Math.max(p.x, cur.x) + 12 + i * 5
-    const r = 6
+  const resolved = all
+    .map((n) => ({ n, p: pos(n.key) }))
+    .filter((item): item is { n: (typeof all)[number]; p: { x: number; y: number } } =>
+      Boolean(item.p),
+    )
+  // 在右侧 32px 通道内按连线总数动态压缩间距，避免节点较多时连线溢出右缘。
+  const step = Math.min(5, 24 / Math.max(resolved.length, 1))
+  const out: { key: string; d: string; state: EdgeState }[] = []
+  resolved.forEach(({ n, p }, i) => {
+    const cx = Math.max(p.x, cur.x) + 12 + i * step
     const [a, b] = p.y < cur.y ? [p, cur] : [cur, p]
+    const r = Math.min(6, Math.max(0, (b.y - a.y) / 2))
     out.push({
       key: n.key,
       state: n.edge ?? 'idle',

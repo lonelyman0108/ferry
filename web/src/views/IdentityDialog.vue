@@ -20,7 +20,6 @@ import { toast } from 'vue-sonner'
 import { api, errorText } from '@/api'
 import ConfirmButton from '@/components/ConfirmButton.vue'
 import DialogShell from '@/components/DialogShell.vue'
-import EntityIcon from '@/components/EntityIcon.vue'
 import ListSkeleton from '@/components/ListSkeleton.vue'
 import SectionHeading from '@/components/SectionHeading.vue'
 import SourceAvatar from '@/components/SourceAvatar.vue'
@@ -29,23 +28,12 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { copyText, expiryState, fmtAgo, fmtTime, secondaryKey } from '@/format'
-import { destMark, icons } from '@/lib/icons'
 import { type Tone, toneDot, toneText } from '@/lib/tone'
-import {
-  type Identity,
-  type IdentityPush,
-  type PushJob,
-  pushErrored,
-  pushStateOf,
-  pushStates,
-  type Version,
-  versionStatus,
-} from '@/types'
+import { type Identity, type Version, versionStatus } from '@/types'
 
-// 登录态的详情，是来源详情上的弹窗（和来源编辑器一样），地址带 ?identity=<ID> 可直接打开。
-// 上面是各字段的当前值，下面的历史值只列当前值以外的版本（旧值、待审核、已驳回），不再重复当前值。
-// 字段有待审核的值时，当前值卡片上给出“前往审核”，切到这个字段的历史并定位到第一条待审核。
-// sourceEnabled 是所属来源是否启用，登录态接口不带这一项，由打开弹窗的来源详情传入，停用时头像灰显。
+// 身份的历史版本与审核弹窗，作为来源详情的弹窗打开，地址带 ?identity=<ID> 可直接定位。
+// 上方展示各字段当前值，下方历史值仅列出当前值以外的版本（已替换、待审核、已驳回）。
+// sourceEnabled 由所属来源详情传入，停用时头像灰显。
 const props = defineProps<{ id: string; sourceEnabled?: boolean }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
 
@@ -54,6 +42,9 @@ const versions = ref<Version[]>([])
 const field = ref('')
 const more = ref(false)
 const revealed = reactive<Record<number, string>>({})
+const shownIds = reactive<Record<number, boolean>>({})
+const revealingId = ref(0)
+const inflightReveal = new Map<number, Promise<string>>()
 const busy = ref(false)
 const wide = useMediaQuery('(min-width: 640px)')
 
@@ -78,39 +69,9 @@ async function loadVersions(append = false) {
   more.value = page.length === pageSize
 }
 
-// 推送：这个来源的每条推送规则，以及推给这个身份的最近一次任务。
-const pushes = ref<IdentityPush[]>([])
-async function loadPushes() {
-  pushes.value = (await api.get<IdentityPush[]>(`/identities/${props.id}/pushes`)).data
-}
-
-const pushing = ref(0)
-async function pushNow(p: IdentityPush) {
-  pushing.value = p.binding_id
-  try {
-    const job = (
-      await api.post<PushJob>('/pushes', {
-        binding_id: p.binding_id,
-        identity_id: p.mode === 'per_identity' ? Number(props.id) : null,
-      })
-    ).data
-    const state = pushStateOf(job)
-    if (state === 'success') toast.success('推送成功')
-    else if (state === 'failed' || state === 'retrying')
-      toast.error(job.last_error ? `推送失败：${job.last_error}` : '推送失败')
-    else toast.info(`推送状态：${pushStates[state].label}`)
-    await loadPushes()
-    emit('changed')
-  } catch (e) {
-    toast.error(errorText(e))
-  } finally {
-    pushing.value = 0
-  }
-}
-
 async function refresh() {
   try {
-    await Promise.all([loadIdentity(), loadVersions(), loadPushes()])
+    await Promise.all([loadIdentity(), loadVersions()])
   } catch (e) {
     toast.error(errorText(e))
   }
@@ -126,7 +87,7 @@ async function pickField(v: string | number) {
   }
 }
 
-// 前往审核：切到这个字段的历史，滚到第一条待审核，焦点放在它的“通过”上。
+// 前往审核：切到该字段的历史，滚动到第一条待审核并将焦点移至「通过」按钮。
 const reduceMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
 async function goReview(key: string) {
   await pickField(key)
@@ -137,29 +98,52 @@ async function goReview(key: string) {
   card.querySelector<HTMLElement>('[data-approve]')?.focus({ preventScroll: true })
 }
 
-// 原值只在点了“显示”之后才向后端要，后端会写一条审计。
+// 原值按版本 ID 缓存在 revealed 中，首次查看或复制向后端请求并写入审计，后续切换显示或再次复制复用缓存。
+async function ensureRevealed(v: Version): Promise<string> {
+  if (!v.masked) return v.value
+  if (revealed[v.id] !== undefined) return revealed[v.id]!
+  let req = inflightReveal.get(v.id)
+  if (!req) {
+    req = api
+      .post<{ value: string }>(`/versions/${v.id}/reveal`, {})
+      .then((res) => {
+        revealed[v.id] = res.data.value
+        return res.data.value
+      })
+      .finally(() => {
+        inflightReveal.delete(v.id)
+      })
+    inflightReveal.set(v.id, req)
+  }
+  return req
+}
+
 async function toggleReveal(v: Version) {
-  if (revealed[v.id] !== undefined) {
-    delete revealed[v.id]
+  if (shownIds[v.id]) {
+    shownIds[v.id] = false
     return
   }
+  revealingId.value = v.id
   try {
-    revealed[v.id] = (await api.post<{ value: string }>(`/versions/${v.id}/reveal`, {})).data.value
+    await ensureRevealed(v)
+    shownIds[v.id] = true
   } catch (e) {
     toast.error(errorText(e))
+  } finally {
+    if (revealingId.value === v.id) revealingId.value = 0
   }
 }
 
 async function copyValue(v: Version) {
+  revealingId.value = v.id
   try {
-    const val = v.masked
-      ? (revealed[v.id] ??
-        (await api.post<{ value: string }>(`/versions/${v.id}/reveal`, {})).data.value)
-      : v.value
+    const val = await ensureRevealed(v)
     await copyText(val)
     toast.success('已复制原值')
   } catch (e) {
     toast.error(errorText(e))
+  } finally {
+    if (revealingId.value === v.id) revealingId.value = 0
   }
 }
 
@@ -177,7 +161,28 @@ async function act(v: Version, action: 'approve' | 'reject' | 'activate', done: 
   }
 }
 
-// 过期提示：已过期标红，快过期的标黄（时长见 expiringWithinMs）。
+async function reviewAll(action: 'approve' | 'reject') {
+  busy.value = true
+  try {
+    const { data } = await api.post<{ ok: boolean; reviewed: number }>(
+      `/identities/${props.id}/review`,
+      { action },
+    )
+    toast.success(
+      action === 'approve'
+        ? `已全部通过 ${data.reviewed} 个待审核版本`
+        : `已全部驳回 ${data.reviewed} 个待审核版本`,
+    )
+    await refresh()
+    emit('changed')
+  } catch (e) {
+    toast.error(errorText(e))
+  } finally {
+    busy.value = false
+  }
+}
+
+// 过期提示：已过期标红，即将过期标黄（时长见 expiringWithinMs）。
 function expiry(v: Version): { text: string; tone: Tone } | null {
   if (!v.expires_at) return null
   const state = expiryState(v.expires_at)
@@ -187,14 +192,14 @@ function expiry(v: Version): { text: string; tone: Tone } | null {
 }
 
 function shown(v: Version) {
-  return revealed[v.id] ?? v.value
+  return shownIds[v.id] && revealed[v.id] !== undefined ? revealed[v.id]! : v.value
 }
 </script>
 
 <template>
   <DialogShell
     :open="true"
-    :title="identity?.source_name ?? '登录态'"
+    :title="identity?.source_name ?? '历史版本与审核'"
     :icon="DatabaseIcon"
     size="xl"
     @close="emit('close')"
@@ -207,6 +212,9 @@ function shown(v: Version) {
       />
     </template>
     <template #badges>
+      <span v-if="identity?.note" class="text-foreground text-sm font-normal">{{
+        identity.note
+      }}</span>
       <span v-if="identity" class="text-muted-foreground font-mono text-sm font-normal">{{
         identity.key === 'default' ? '默认' : identity.key
       }}</span>
@@ -222,6 +230,33 @@ function shown(v: Version) {
       >
     </template>
     <template v-if="identity">
+      <div
+        v-if="pendingTotal"
+        class="border-warning/30 bg-warning/5 mb-6 flex flex-wrap items-center gap-3 rounded-xl border px-4 py-3"
+      >
+        <ShieldAlertIcon class="text-warning size-4 shrink-0" />
+        <span class="min-w-0 flex-1 text-sm font-medium">
+          该身份有 {{ pendingTotal }} 个待审核版本
+        </span>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button size="sm" :disabled="busy" @click="reviewAll('approve')">
+            <CheckIcon /> 全部通过
+          </Button>
+          <ConfirmButton
+            title="驳回全部待审核版本？"
+            :description="`将驳回该身份下全部 ${pendingTotal} 个待审核版本，当前生效值保持不变。`"
+            confirm-text="全部驳回"
+            variant="outline"
+            size="sm"
+            class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+            :disabled="busy"
+            @confirm="reviewAll('reject')"
+          >
+            <XIcon /> 全部驳回
+          </ConfirmButton>
+        </div>
+      </div>
+
       <SectionHeading title="当前值" :icon="KeyRoundIcon" />
       <div class="mb-8 grid gap-3 md:grid-cols-2">
         <Card
@@ -253,14 +288,16 @@ function shown(v: Version) {
                   v-if="f.current.masked"
                   variant="ghost"
                   size="icon-sm"
-                  :aria-label="revealed[f.current.id] !== undefined ? '隐藏原值' : '显示原值'"
+                  :disabled="revealingId === f.current.id"
+                  :aria-label="shownIds[f.current.id] ? '隐藏原值' : '显示原值'"
                   @click="toggleReveal(f.current)"
                 >
-                  <EyeOffIcon v-if="revealed[f.current.id] !== undefined" /><EyeIcon v-else />
+                  <EyeOffIcon v-if="shownIds[f.current.id]" /><EyeIcon v-else />
                 </Button>
                 <Button
                   variant="ghost"
                   size="icon-sm"
+                  :disabled="revealingId === f.current.id"
                   :aria-label="`复制${f.name || f.key}的原值`"
                   title="复制原值"
                   @click="copyValue(f.current)"
@@ -286,64 +323,6 @@ function shown(v: Version) {
           </CardContent>
         </Card>
       </div>
-
-      <SectionHeading title="推送" :icon="icons.push">
-        <template #actions>
-          <router-link
-            :to="{ path: '/destinations', query: { tab: 'bindings', source: identity.source_key } }"
-            class="text-primary text-sm underline-offset-2 hover:underline max-md:relative max-md:-my-3 max-md:-mr-2 max-md:flex max-md:min-h-11 max-md:items-center max-md:px-2"
-            >管理推送规则</router-link
-          >
-        </template>
-      </SectionHeading>
-      <div v-if="pushes.length" class="mb-8 divide-y rounded-xl border">
-        <div
-          v-for="p in pushes"
-          :key="p.binding_id"
-          class="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3"
-        >
-          <EntityIcon :mark="destMark(p.destination_kind)" size="sm" />
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-2 text-sm font-medium">
-              {{ p.destination_name }}
-              <StatusBadge v-if="!p.enabled" tone="neutral" dot>已停用</StatusBadge>
-              <StatusBadge v-else-if="p.last" :tone="pushStates[pushStateOf(p.last)].tone" dot>{{
-                pushStates[pushStateOf(p.last)].label
-              }}</StatusBadge>
-              <StatusBadge v-else tone="neutral" dot>未推送</StatusBadge>
-            </div>
-            <div class="text-muted-foreground text-xs">
-              {{ p.mode === 'joined' ? '合并为一条' : '每个身份一条' }}
-              <template v-if="p.last">
-                · {{ fmtAgo(p.last.finished_at ?? p.last.created_at) }}</template
-              >
-            </div>
-            <p
-              v-if="p.last?.last_error"
-              class="mt-1 text-xs break-all"
-              :class="pushErrored(p.last) ? 'text-destructive' : 'text-muted-foreground'"
-            >
-              {{ p.last.last_error }}
-            </p>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            :disabled="!p.enabled || pushing === p.binding_id"
-            @click="pushNow(p)"
-            ><component :is="icons.push" /> 手动推送</Button
-          >
-        </div>
-      </div>
-      <p v-else class="text-muted-foreground mb-8 text-sm">
-        该来源暂无推送规则，可在
-        <router-link
-          :to="{ path: `/sources/${identity.source_id}`, query: { edit: 'setup' } }"
-          class="text-primary underline-offset-2 hover:underline"
-          >接入清单</router-link
-        >
-        中添加。
-      </p>
 
       <SectionHeading title="历史值" :icon="HistoryIcon">
         <template #actions>
@@ -389,10 +368,11 @@ function shown(v: Version) {
                   v-if="v.masked"
                   variant="ghost"
                   size="icon-sm"
-                  :aria-label="revealed[v.id] !== undefined ? '隐藏原值' : '显示原值'"
+                  :disabled="revealingId === v.id"
+                  :aria-label="shownIds[v.id] ? '隐藏原值' : '显示原值'"
                   @click="toggleReveal(v)"
                 >
-                  <EyeOffIcon v-if="revealed[v.id] !== undefined" /><EyeIcon v-else />
+                  <EyeOffIcon v-if="shownIds[v.id]" /><EyeIcon v-else />
                 </Button>
               </div>
               <p
@@ -415,7 +395,13 @@ function shown(v: Version) {
                   expiry(v)!.text
                 }}</span>
                 <div class="ml-auto flex gap-1">
-                  <Button variant="ghost" size="xs" @click="copyValue(v)"><CopyIcon /> 复制</Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    :disabled="revealingId === v.id"
+                    @click="copyValue(v)"
+                    ><CopyIcon /> 复制</Button
+                  >
                   <template v-if="v.status === 'pending_review'">
                     <Button
                       size="sm"

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ActivityIcon, ScrollTextIcon } from '@lucide/vue'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 
@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useLive } from '@/stores/live'
 import type { ActivityItem, ActivityPage, SourceSummary } from '@/types'
 
 import AuditList from './settings/AuditList.vue'
@@ -80,7 +81,22 @@ watch([source, problems], () => {
   void load()
 })
 
+const live = useLive()
+let liveTimer: ReturnType<typeof setTimeout> | undefined
+const unsubLive = live.subscribe(() => {
+  if (tab.value !== 'timeline') return
+  clearTimeout(liveTimer)
+  liveTimer = setTimeout(() => {
+    liveTimer = undefined
+    void load()
+  }, 400)
+})
+
 onMounted(() => void load())
+onUnmounted(() => {
+  unsubLive()
+  clearTimeout(liveTimer)
+})
 </script>
 
 <template>
@@ -125,7 +141,7 @@ onMounted(() => void load())
       </div>
     </TabsContent>
 
-    <TabsContent value="audit">
+    <TabsContent value="audit" class="grid gap-4">
       <AuditList />
     </TabsContent>
   </Tabs>

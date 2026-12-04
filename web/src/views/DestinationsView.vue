@@ -1,34 +1,24 @@
 <script setup lang="ts">
-import {
-  ArrowRightIcon,
-  MergeIcon,
-  HistoryIcon,
-  PlugZapIcon,
-  PlusIcon,
-  RefreshCwIcon,
-  SplitIcon,
-} from '@lucide/vue'
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { ArrowRightIcon, HistoryIcon, PlugZapIcon, PlusIcon, RefreshCwIcon } from '@lucide/vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { api, errorText } from '@/api'
-import ChoiceCards from '@/components/ChoiceCards.vue'
+import BindingEditDialog from '@/components/dialogs/BindingEditDialog.vue'
+import DestinationEditDialog from '@/components/dialogs/DestinationEditDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
-import FormField from '@/components/FormField.vue'
-import FormSection from '@/components/FormSection.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import HintText from '@/components/HintText.vue'
 import EntityIcon from '@/components/EntityIcon.vue'
+import FormDialog from '@/components/FormDialog.vue'
+import FormField from '@/components/FormField.vue'
+import HintText from '@/components/HintText.vue'
 import ListRow from '@/components/ListRow.vue'
 import ListSkeleton from '@/components/ListSkeleton.vue'
-import KeyValueEditor from '@/components/KeyValueEditor.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import RowActions from '@/components/RowActions.vue'
 import SourceAvatar from '@/components/SourceAvatar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import {
   Table,
@@ -39,25 +29,23 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Textarea } from '@/components/ui/textarea'
 import { fmtAgo, fmtTime } from '@/format'
-import { urlProblem, useFormCheck } from '@/lib/form'
+import { useFormCheck } from '@/lib/form'
 import { destMark, icons } from '@/lib/icons'
 import { toneText } from '@/lib/tone'
 import { useOverview } from '@/stores/overview'
 import {
-  type Identity,
   type Binding,
   bindingModes,
-  type DestConfig,
   type Destination,
   destinationKinds,
+  type Identity,
+  pushErrored,
   type PushJob,
   pushStateOf,
   pushStates,
   pushTrigger,
   type SourceSummary,
-  type SourceView,
 } from '@/types'
 
 const route = useRoute()
@@ -90,38 +78,6 @@ const sources = ref<SourceSummary[]>([])
 const identities = ref<Identity[]>([])
 const busy = ref(false)
 
-// 模板语法和 Vue 的插值撞了，示例放在这里再输出。
-const bodyExample = '{{index .VarMap "JD_COOKIE"}}'
-const kindOptions = [
-  {
-    value: 'qinglong' as const,
-    label: '青龙',
-    description: '通过 OpenAPI 写入环境变量',
-    brand: 'qinglong',
-  },
-  {
-    value: 'webhook' as const,
-    label: 'Webhook',
-    description: 'HTTP 请求，可选 HMAC 签名',
-    icon: icons.webhook,
-  },
-]
-const modeOptions = [
-  {
-    value: 'per_identity' as const,
-    label: '每个身份一条',
-    description: '按身份分别写入，备注',
-    code: 'ferry:<来源>:<身份>',
-    icon: SplitIcon,
-  },
-  {
-    value: 'joined' as const,
-    label: '合并为一条',
-    description: '多个身份以 & 连接，备注',
-    code: 'ferry:<来源>',
-    icon: MergeIcon,
-  },
-]
 const sourceOf = (id: number) => sources.value.find((s) => s.id === id)
 const sourceName = (id: number) => sourceOf(id)?.name ?? `#${id}`
 const destOf = (id: number) => dests.value.find((d) => d.id === id)
@@ -216,91 +172,73 @@ async function retry(p: PushJob) {
 }
 
 // ---- 目的地 ----
-const destForm = reactive({
-  open: false,
-  id: 0,
-  name: '',
-  kind: 'qinglong' as Destination['kind'],
-  enabled: true,
-  config: {} as DestConfig,
-  secrets: {} as Record<string, boolean>,
-})
-
-const destCheck = useFormCheck(() => {
-  const c = destForm.config
-  const q = destForm.kind === 'qinglong'
-  return {
-    name: !destForm.name.trim() && '请填写名称',
-    base_url: q && urlProblem(c.base_url),
-    client_id: q && !c.client_id?.trim() && '请填写 Client ID',
-    // 编辑时密钥不回显，留空沿用旧值。
-    client_secret:
-      q && !c.client_secret && !destForm.secrets.client_secret && '请填写 Client Secret',
-    url: !q && urlProblem(c.url, 'URL'),
-  }
-})
+const destDialogOpen = ref(false)
+const editingDest = ref<Destination | null>(null)
 
 function newDest() {
-  destCheck.reset()
-  Object.assign(destForm, {
-    open: true,
-    id: 0,
-    name: '',
-    kind: 'qinglong',
-    enabled: true,
-    config: { method: 'POST' },
-    secrets: {},
-  })
+  editingDest.value = null
+  destDialogOpen.value = true
 }
 
-// 推送规则要先有目的地：切到目的地标签页，打开新建表单。
+// 推送规则需先存在目的地：切换至目的地标签页并打开新建表单。
 function startDest() {
   tab.value = 'destinations'
   newDest()
 }
 
 function editDest(d: Destination) {
-  destCheck.reset()
-  Object.assign(destForm, {
-    open: true,
-    id: d.id,
-    name: d.name,
-    kind: d.kind,
-    enabled: d.enabled,
-    config: { ...d.config },
-    secrets: d.secrets_set,
-  })
+  editingDest.value = d
+  destDialogOpen.value = true
 }
 
-async function saveDest() {
-  if (!destCheck.ok()) return
-  busy.value = true
+async function retryDestFailures(destId: number) {
   try {
-    const c = destForm.config
-    const config: DestConfig =
-      destForm.kind === 'qinglong'
-        ? {
-            base_url: c.base_url,
-            client_id: c.client_id,
-            client_secret: c.client_secret || undefined,
-          }
-        : {
-            url: c.url,
-            method: c.method,
-            headers: c.headers,
-            body: c.body || undefined,
-            secret: c.secret || undefined,
-          }
-    const body = { name: destForm.name, kind: destForm.kind, enabled: destForm.enabled, config }
-    if (destForm.id) await api.put(`/destinations/${destForm.id}`, body)
-    else await api.post('/destinations', body)
-    toast.success('已保存')
-    destForm.open = false
-    await load()
+    const jobs = (await api.get<PushJob[]>('/pushes', { params: { destination: destId } })).data
+    const seen = new Set<string>()
+    const targets: PushJob[] = []
+    for (const j of jobs) {
+      const key = `${j.binding_id}:${j.identity_id ?? 0}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (pushErrored(j)) targets.push(j)
+    }
+    if (!targets.length) {
+      toast.info('暂无待重试的失败推送')
+      return
+    }
+    let ok = 0
+    for (const j of targets) {
+      try {
+        const res = (await api.post<PushJob>(`/pushes/${j.id}/retry`, {})).data
+        if (res.status === 'success') ok++
+      } catch {
+        // 单条重试失败不中断其余任务
+      }
+    }
+    if (ok === targets.length) toast.success(`${ok} 条推送全部成功`)
+    else toast.error(`已重试 ${targets.length} 条推送，其中 ${targets.length - ok} 条失败`)
+    await Promise.all([load(), overview.load()])
   } catch (e) {
     toast.error(errorText(e))
-  } finally {
-    busy.value = false
+  }
+}
+
+async function onDestSaved(saved: Destination) {
+  const isEdit = !!editingDest.value
+  await Promise.all([load(), overview.load()])
+  if (!isEdit) return
+  const refreshed = dests.value.find((d) => d.id === saved.id)
+  const failedCount = refreshed?.problems ?? 0
+  if (failedCount > 0) {
+    toast.success('已保存', {
+      description: `该目的地有 ${failedCount} 个推送异常，可立即重试`,
+      action: {
+        label: '立即重试',
+        onClick: () => void retryDestFailures(saved.id),
+      },
+    })
+  } else {
+    toast.success('已保存')
   }
 }
 
@@ -357,98 +295,35 @@ async function removeDest(d: Destination) {
   try {
     await api.delete(`/destinations/${d.id}`)
     toast.success('已删除')
-    await load()
+    await Promise.all([load(), overview.load()])
   } catch (e) {
     toast.error(errorText(e))
   }
 }
 
 // ---- 推送规则 ----
-const bindForm = reactive({
-  open: false,
-  id: 0,
-  source_id: 0,
-  destination_id: 0,
-  mode: 'per_identity' as Binding['mode'],
-  rename: {} as Record<string, string>,
-  enabled: true,
-})
-const outputs = ref<string[]>([])
-const noSources = '暂无来源，请在“来源”页面新建'
-const noDests = '暂无目的地，请在“目的地”标签页新建'
-const bindCheck = useFormCheck(() => ({
-  source_id: !bindForm.source_id && (sources.value.length ? '请选择来源' : noSources),
-  destination_id: !bindForm.destination_id && (dests.value.length ? '请选择目的地' : noDests),
-}))
+const bindingDialogOpen = ref(false)
+const editingBinding = ref<Binding | null>(null)
 
-async function loadOutputs(sourceID: number) {
-  outputs.value = []
-  if (!sourceID) return
-  try {
-    const s = (await api.get<SourceView>(`/sources/${sourceID}`)).data
-    outputs.value = (s.outputs ?? []).map((o) => o.name)
-  } catch (e) {
-    toast.error(errorText(e))
-  }
+function newBinding() {
+  editingBinding.value = null
+  bindingDialogOpen.value = true
 }
 
-async function newBinding() {
-  bindCheck.reset()
-  Object.assign(bindForm, {
-    open: true,
-    id: 0,
-    source_id: filteredSourceID.value || sources.value[0]?.id || 0,
-    destination_id: dests.value[0]?.id ?? 0,
-    mode: 'per_identity',
-    rename: {},
-    enabled: true,
-  })
-  await loadOutputs(bindForm.source_id)
+function editBinding(b: Binding) {
+  editingBinding.value = b
+  bindingDialogOpen.value = true
 }
 
-async function editBinding(b: Binding) {
-  bindCheck.reset()
-  Object.assign(bindForm, { open: true, ...b, rename: { ...b.rename } })
-  await loadOutputs(b.source_id)
-}
-
-// 换来源后输出变量不同，改名表跟着清空。change 事件比 v-model 先到，等一拍再读新值。
-async function pickSource() {
-  await nextTick()
-  bindForm.rename = {}
-  await loadOutputs(bindForm.source_id)
-}
-
-async function saveBinding() {
-  if (!bindCheck.ok()) return
-  busy.value = true
-  try {
-    const rename: Record<string, string> = {}
-    for (const [k, v] of Object.entries(bindForm.rename)) if (v.trim()) rename[k] = v.trim()
-    const body = {
-      source_id: bindForm.source_id,
-      destination_id: bindForm.destination_id,
-      mode: bindForm.mode,
-      rename,
-      enabled: bindForm.enabled,
-    }
-    if (bindForm.id) await api.put(`/bindings/${bindForm.id}`, body)
-    else await api.post('/bindings', body)
-    toast.success('已保存')
-    bindForm.open = false
-    await load()
-  } catch (e) {
-    toast.error(errorText(e))
-  } finally {
-    busy.value = false
-  }
+async function onBindingSaved() {
+  await Promise.all([load(), overview.load()])
 }
 
 async function removeBinding(b: Binding) {
   try {
     await api.delete(`/bindings/${b.id}`)
     toast.success('已删除')
-    await load()
+    await Promise.all([load(), overview.load()])
   } catch (e) {
     toast.error(errorText(e))
   }
@@ -624,7 +499,7 @@ async function runPush() {
       >
         <Button v-if="!dests.length" @click="startDest"><PlusIcon /> 新建目的地</Button>
         <Button v-else-if="!sources.length" as-child
-          ><RouterLink to="/sources"><PlusIcon /> 新建来源</RouterLink></Button
+          ><RouterLink to="/sources/new"><PlusIcon /> 新建来源</RouterLink></Button
         >
         <Button v-else @click="newBinding"><PlusIcon /> 新建推送规则</Button>
       </EmptyState>
@@ -820,188 +695,21 @@ async function runPush() {
     </TabsContent>
   </Tabs>
 
-  <!-- 目的地表单 -->
-  <FormDialog
-    v-model:open="destForm.open"
-    v-model:enabled="destForm.enabled"
-    :title="destForm.id ? '编辑目的地' : '新建目的地'"
-    :description="destForm.id ? destForm.name : '登录态更新后的推送目标'"
-    :brand="destForm.kind === 'qinglong' ? 'qinglong' : undefined"
-    :icon="icons.webhook"
-    :busy="busy"
-    @submit="saveDest"
-  >
-    <FormSection title="基本" :cols="1">
-      <FormField label="类型" :hint="destForm.id ? '创建后不可修改' : ''">
-        <ChoiceCards
-          v-model="destForm.kind"
-          :options="kindOptions"
-          :disabled="!!destForm.id"
-          label="类型"
-        />
-      </FormField>
-      <FormField label="名称" for="d-name" :error="destCheck.errors.name">
-        <Input id="d-name" v-model="destForm.name" placeholder="如 青龙-家庭" />
-      </FormField>
-    </FormSection>
+  <DestinationEditDialog
+    v-model:open="destDialogOpen"
+    :destination="editingDest"
+    :silent-toast="!!editingDest"
+    @saved="onDestSaved"
+  />
 
-    <FormSection
-      v-if="destForm.kind === 'qinglong'"
-      title="连接"
-      description="在青龙“系统设置 → 应用设置”中创建应用，授权范围选择“环境变量”"
-    >
-      <FormField label="地址" for="d-base" full :error="destCheck.errors.base_url">
-        <Input
-          id="d-base"
-          v-model="destForm.config.base_url"
-          class="font-mono"
-          placeholder="http://host:5700"
-        />
-      </FormField>
-      <FormField label="Client ID" for="d-cid" :error="destCheck.errors.client_id">
-        <Input id="d-cid" v-model="destForm.config.client_id" class="font-mono" />
-      </FormField>
-      <FormField label="Client Secret" for="d-csecret" :error="destCheck.errors.client_secret">
-        <Input
-          id="d-csecret"
-          v-model="destForm.config.client_secret"
-          type="password"
-          autocomplete="new-password"
-          :placeholder="destForm.secrets.client_secret ? '已设置，留空不修改' : ''"
-        />
-      </FormField>
-    </FormSection>
-
-    <template v-else>
-      <FormSection title="请求">
-        <div class="grid gap-4 sm:col-span-2 sm:grid-cols-[7rem_1fr]">
-          <FormField label="方法" for="d-method">
-            <NativeSelect id="d-method" v-model="destForm.config.method" class="w-full">
-              <NativeSelectOption v-for="m in ['POST', 'PUT', 'PATCH']" :key="m" :value="m">{{
-                m
-              }}</NativeSelectOption>
-            </NativeSelect>
-          </FormField>
-          <FormField label="URL" for="d-url" :error="destCheck.errors.url">
-            <Input
-              id="d-url"
-              v-model="destForm.config.url"
-              class="font-mono"
-              placeholder="https://host/path"
-            />
-          </FormField>
-        </div>
-        <FormField label="请求头" optional full>
-          <KeyValueEditor v-model="destForm.config.headers" />
-        </FormField>
-        <FormField label="请求体模板" for="d-body" optional full>
-          <Textarea id="d-body" v-model="destForm.config.body" rows="4" class="font-mono" />
-          <template #hint>
-            Go 模板；留空时发送默认 JSON（source、identity、vars）。变量引用示例：<code
-              class="font-mono"
-              >{{ bodyExample }}</code
-            >
-          </template>
-        </FormField>
-      </FormSection>
-      <FormSection title="签名" :cols="1">
-        <FormField
-          label="HMAC 密钥"
-          for="d-secret"
-          optional
-          hint="设置后请求头携带 X-Ferry-Signature（HMAC-SHA256）"
-        >
-          <Input
-            id="d-secret"
-            v-model="destForm.config.secret"
-            type="password"
-            autocomplete="new-password"
-            :placeholder="destForm.secrets.secret ? '已设置，留空不修改' : ''"
-          />
-        </FormField>
-      </FormSection>
-    </template>
-  </FormDialog>
-
-  <!-- 推送规则表单 -->
-  <FormDialog
-    v-model:open="bindForm.open"
-    v-model:enabled="bindForm.enabled"
-    :title="bindForm.id ? '编辑推送规则' : '新建推送规则'"
-    :description="
-      bindForm.id
-        ? `${sourceName(bindForm.source_id)} → ${destName(bindForm.destination_id)}`
-        : '将来源的输出变量推送至目的地'
-    "
-    :icon="icons.bindings"
-    :busy="busy"
-    @submit="saveBinding"
-  >
-    <FormSection title="来源与目的地" :description="bindForm.id ? '创建后不可修改' : ''">
-      <FormField
-        label="来源"
-        for="b-source"
-        :hint="sources.length ? '' : noSources"
-        :error="bindCheck.errors.source_id"
-      >
-        <NativeSelect
-          id="b-source"
-          v-model.number="bindForm.source_id"
-          :disabled="!!bindForm.id"
-          class="w-full"
-          @change="pickSource"
-        >
-          <NativeSelectOption v-for="s in sources" :key="s.id" :value="s.id">{{
-            s.name
-          }}</NativeSelectOption>
-        </NativeSelect>
-      </FormField>
-      <FormField
-        label="目的地"
-        for="b-dest"
-        :hint="dests.length ? '' : noDests"
-        :error="bindCheck.errors.destination_id"
-      >
-        <NativeSelect
-          id="b-dest"
-          v-model.number="bindForm.destination_id"
-          :disabled="!!bindForm.id"
-          class="w-full"
-        >
-          <NativeSelectOption v-for="d in dests" :key="d.id" :value="d.id">{{
-            d.name
-          }}</NativeSelectOption>
-        </NativeSelect>
-      </FormField>
-    </FormSection>
-
-    <FormSection title="写入方式" :cols="1">
-      <ChoiceCards v-model="bindForm.mode" :options="modeOptions" label="写入方式" />
-    </FormSection>
-
-    <FormSection title="变量重命名" description="留空则沿用原变量名" :cols="1">
-      <!-- 手机上原变量名在上、输入框在下，变量名完整显示，不截断 -->
-      <div
-        v-for="o in outputs"
-        :key="o"
-        class="grid grid-cols-1 items-center gap-1.5 sm:grid-cols-[1fr_auto_1fr] sm:gap-2"
-      >
-        <code
-          class="bg-muted justify-self-start rounded px-2 py-1.5 font-mono text-xs break-all sm:justify-self-stretch sm:truncate sm:break-normal"
-          :title="o"
-          >{{ o }}</code
-        >
-        <ArrowRightIcon class="text-muted-foreground size-4 max-sm:hidden" />
-        <Input
-          v-model="bindForm.rename[o]"
-          :aria-label="`${o} 重命名为`"
-          class="font-mono"
-          :placeholder="o"
-        />
-      </div>
-      <p v-if="!outputs.length" class="text-muted-foreground text-sm">该来源未定义输出变量</p>
-    </FormSection>
-  </FormDialog>
+  <BindingEditDialog
+    v-model:open="bindingDialogOpen"
+    :binding="editingBinding"
+    :preset-source-id="filteredSourceID || 0"
+    :sources="sources"
+    :destinations="dests"
+    @saved="onBindingSaved"
+  />
 
   <!-- 手动推送 -->
   <FormDialog

@@ -50,7 +50,11 @@ defineEmits<{ confirm: [] }>()
       <AlertDialogFooter>
         <AlertDialogCancel>取消</AlertDialogCancel>
         <AlertDialogAction
-          :class="danger ? 'bg-destructive hover:bg-destructive/90 text-white' : ''"
+          :class="
+            danger
+              ? 'bg-destructive hover:bg-destructive/90 text-white dark:bg-[oklch(0.46_0.19_22)] dark:hover:bg-[oklch(0.51_0.19_22)] dark:text-white'
+              : ''
+          "
           @click="$emit('confirm')"
           >{{ confirmText }}</AlertDialogAction
         >

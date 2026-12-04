@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { BotIcon, KeyRoundIcon, UserRoundIcon, UserRoundXIcon } from '@lucide/vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { api, errorText } from '@/api'
 import HintText from '@/components/HintText.vue'
+import ListSkeleton from '@/components/ListSkeleton.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { Button } from '@/components/ui/button'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
@@ -20,6 +21,7 @@ import {
 import { fmtTime } from '@/format'
 import { icons } from '@/lib/icons'
 import type { Tone } from '@/lib/tone'
+import { useLive } from '@/stores/live'
 import {
   auditCategories,
   type AuditLog,
@@ -61,7 +63,21 @@ async function load(append = false) {
   }
 }
 
-onMounted(() => load())
+const live = useLive()
+let liveTimer: ReturnType<typeof setTimeout> | undefined
+const unsubLive = live.subscribe(() => {
+  clearTimeout(liveTimer)
+  liveTimer = setTimeout(() => {
+    liveTimer = undefined
+    void load()
+  }, 400)
+})
+
+onMounted(() => void load())
+onUnmounted(() => {
+  unsubLive()
+  clearTimeout(liveTimer)
+})
 
 // 颜色看结果；查看原值没有成败之分，单独标出来，方便查谁看过。
 function tone(a: AuditLog): Tone {
@@ -137,7 +153,8 @@ function detail(a: AuditLog) {
       }}</NativeSelectOption>
     </NativeSelect>
   </div>
-  <div class="bg-card overflow-hidden rounded-xl border">
+  <ListSkeleton v-if="!list" variant="table" :rows="5" />
+  <div v-else class="bg-card overflow-hidden rounded-xl border">
     <Table>
       <TableHeader class="bg-muted/40">
         <TableRow>

@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { CheckIcon, DownloadIcon, EyeIcon, LoaderCircleIcon, TriangleAlertIcon } from '@lucide/vue'
+import {
+  CheckIcon,
+  DownloadIcon,
+  EyeIcon,
+  LoaderCircleIcon,
+  RefreshCwIcon,
+  TriangleAlertIcon,
+} from '@lucide/vue'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
 
@@ -10,20 +17,23 @@ import QrCode from '@/components/QrCode.vue'
 import { Button } from '@/components/ui/button'
 import { fmtAgo } from '@/format'
 import { cn } from '@/lib/utils'
-import { clients, type SourceSummary, type Subscription } from '@/types'
+import { useLive } from '@/stores/live'
+import { clients, type SourceSummary, type SSEEvent, type Subscription } from '@/types'
 
-// 安装引导：按客户端分四步（安装、开 MITM、填传输密钥、打开 App 验证），每步用这个客户端里的叫法。
-// 打开期间每 3 秒刷新一次订阅，下载、连通的状态就地变化；刷新到的结果通过 updated 交给列表。
+// 安装引导：按客户端分四步（安装、开 MITM、填传输密钥、打开 App 验证），每步使用对应客户端术语。
+// 打开期间订阅 SSE 事件，收到回传或订阅状态事件时立即刷新；刷新到的结果通过 updated 同步给列表。
 const props = defineProps<{ subscription: Subscription | null; sources: SourceSummary[] }>()
 const emit = defineEmits<{ close: []; updated: [s: Subscription] }>()
 
+const live = useLive()
 const sub = ref<Subscription | null>(null)
 const key = ref('')
+const refreshing = ref(false)
 watch(
   () => props.subscription,
-  (s) => {
+  (s, prev) => {
     sub.value = s
-    key.value = ''
+    if (s?.id !== prev?.id || s?.transport.kid !== prev?.transport.kid) key.value = ''
   },
   { immediate: true },
 )
@@ -40,25 +50,81 @@ const sourceNames = computed(() => {
     .join('、')
 })
 
-let timer: ReturnType<typeof setInterval> | undefined
+let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+let debounceTimer: ReturnType<typeof setTimeout> | undefined
+
+function scheduleRefresh() {
+  clearTimeout(debounceTimer)
+  debounceTimer = setTimeout(() => {
+    debounceTimer = undefined
+    void refresh()
+  }, 200)
+}
+
+function shouldRefreshForEvent(ev: SSEEvent): boolean {
+  const cur = sub.value
+  if (!cur) return false
+  if (ev.subscription_id) return ev.subscription_id === cur.id
+  return (
+    ev.type.startsWith('subscription.') ||
+    ev.type === 'identity.new' ||
+    ev.type === 'value.updated' ||
+    ev.type === 'value.pending_review' ||
+    ev.type === 'value.rejected'
+  )
+}
+
+const unsubLive = live.subscribe((ev) => {
+  if (shouldRefreshForEvent(ev)) scheduleRefresh()
+})
+
+function onVisibilityChange() {
+  if (sub.value && document.visibilityState === 'visible') {
+    void refresh()
+  }
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+}
+
 watch(
   () => props.subscription?.id,
   (id) => {
-    clearInterval(timer)
-    if (id) timer = setInterval(refresh, 3000)
+    clearTimeout(fallbackTimer)
+    fallbackTimer = undefined
+    if (!id) return
+    void refresh()
+    if (live.status !== 'connected') {
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = undefined
+        if (sub.value?.id === id) void refresh()
+      }, 3000)
+    }
   },
   { immediate: true },
 )
-onUnmounted(() => clearInterval(timer))
+
+onUnmounted(() => {
+  unsubLive()
+  clearTimeout(fallbackTimer)
+  clearTimeout(debounceTimer)
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+  }
+})
 
 async function refresh() {
-  if (!sub.value) return
+  if (!sub.value || refreshing.value) return
+  refreshing.value = true
   try {
     const s = (await api.get<Subscription>(`/subscriptions/${sub.value.id}`)).data
     sub.value = s
     emit('updated', s)
   } catch {
-    // 定时刷新失败不打扰，下一轮再试
+    // 后台状态刷新失败不打扰操作
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -107,7 +173,7 @@ const done = computed(() => {
 const stepClass = (ok: boolean) =>
   cn(
     'flex size-7 shrink-0 items-center justify-center rounded-full border text-xs font-semibold',
-    ok ? 'border-success bg-success text-white' : 'text-muted-foreground',
+    ok ? 'border-success bg-success text-primary-foreground' : 'text-muted-foreground',
   )
 </script>
 
@@ -169,8 +235,8 @@ const stepClass = (ok: boolean) =>
         <div class="grid min-w-0 gap-2">
           <div class="font-medium">开启 MITM 并信任证书</div>
           <p class="text-muted-foreground text-sm">
-            在 {{ client.label }} 中开启 MITM，生成并安装 CA 证书，然后在 iOS 的“设置 → 通用 →
-            关于本机 → 证书信任设置”中启用对该证书的完全信任。{{ term }}将自动添加以下域名：
+            在 {{ client.label }} 中开启 MITM 并安装 CA 证书。随后在 iOS 的“设置 → 通用 → 关于本机 →
+            证书信任设置”中启用完全信任。{{ term }}将自动添加以下域名：
           </p>
           <div v-if="sub.hostnames.length" class="flex flex-wrap gap-1.5">
             <code
@@ -233,7 +299,18 @@ const stepClass = (ok: boolean) =>
               {{ fmtAgo(sub.last_seen_at) }}
             </template>
             <template v-else>
-              <LoaderCircleIcon class="text-muted-foreground size-4 animate-spin" />等待设备连接…
+              <LoaderCircleIcon class="text-muted-foreground size-4 animate-spin" />
+              <span>等待设备连接…</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                class="ml-auto"
+                :disabled="refreshing"
+                @click="refresh"
+              >
+                <RefreshCwIcon :class="refreshing && 'animate-spin'" /> 刷新状态
+              </Button>
             </template>
           </div>
         </div>

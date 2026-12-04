@@ -33,6 +33,7 @@ import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { copyText } from '@/format'
 import { useFormCheck } from '@/lib/form'
 import { markSetupDone } from '@/router'
+import { useAuth } from '@/stores/auth'
 
 interface SetupStatus {
   needs_config: boolean
@@ -62,6 +63,7 @@ interface Step {
 }
 
 const router = useRouter()
+const auth = useAuth()
 const status = ref<SetupStatus | null>(null)
 const step = ref(0)
 const busy = ref(false)
@@ -252,7 +254,8 @@ async function finish() {
 async function done() {
   if (result.value?.master_key && !keyCheck.ok()) return
   toast.success('初始化完成')
-  await router.replace('/login')
+  await auth.load()
+  await router.replace(auth.user ? '/' : '/login')
 }
 
 async function copyKey() {
@@ -338,7 +341,8 @@ function downloadKey() {
               <template v-else-if="current.id === 'database'">数据库类型与连接</template>
               <template v-else-if="current.id === 'admin'">管理后台登录账号</template>
               <template v-else-if="current.id === 'endpoint'"
-                >设备拉取读取规则、回传登录态所用的地址；初始化后可在系统设置中添加更多</template
+                >设备拉取读取规则、回传登录态所用的地址；初始化后可在“设置 →
+                访问地址”中添加更多</template
               >
               <template v-else-if="current.id === 'review'">写入配置并创建管理员</template>
               <template v-else
@@ -529,7 +533,7 @@ function downloadKey() {
 
         <CardFooter class="justify-end gap-2 border-t">
           <template v-if="current.id === 'key'">
-            <Button @click="done">前往登录</Button>
+            <Button @click="done">进入管理后台</Button>
           </template>
           <template v-else>
             <Button v-if="step > 0" variant="outline" :disabled="busy" @click="step--"

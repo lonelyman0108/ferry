@@ -2,7 +2,9 @@
 import EntityIcon from '@/components/EntityIcon.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import type { Mark } from '@/lib/icons'
-import type { Tone } from '@/lib/tone'
+import { toneDot } from '@/lib/tone'
+
+import type { Badge } from './nodes'
 
 // 流向图上的一张节点卡：标识（品牌图标、来源头像或图标块）、名称、副标题、状态徽章，下面一排概要数字。
 // 左右两侧的小圆点是连线的端口；line 是窄屏上替代连线的一句去向说明，宽屏上画了连线，只留给读屏。
@@ -13,7 +15,7 @@ defineProps<{
   title: string
   subtitle?: string
   mono?: boolean
-  badges?: { label: string; tone: Tone }[]
+  badges?: Badge[]
   meta?: { label: string; value: string; tone?: 'warning' | 'danger' }[]
   line?: string
   muted?: boolean
@@ -60,7 +62,19 @@ defineEmits<{ select: [] }>()
       </span>
     </span>
     <span v-if="badges?.length" class="mt-2 flex flex-wrap gap-1.5">
-      <StatusBadge v-for="b in badges" :key="b.label" :tone="b.tone" dot>{{ b.label }}</StatusBadge>
+      <template v-for="b in badges" :key="b.label">
+        <StatusBadge v-if="b.pulse" :tone="b.tone">
+          <span class="relative flex size-1.5 shrink-0" aria-hidden="true">
+            <span
+              class="absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 motion-reduce:animate-none"
+              :class="toneDot[b.tone]"
+            />
+            <span class="relative inline-flex size-1.5 rounded-full" :class="toneDot[b.tone]" />
+          </span>
+          {{ b.label }}
+        </StatusBadge>
+        <StatusBadge v-else :tone="b.tone" dot>{{ b.label }}</StatusBadge>
+      </template>
     </span>
     <span v-if="meta?.length" class="mt-2.5 grid grid-cols-3 gap-1 border-t pt-2">
       <span v-for="m in meta" :key="m.label" class="min-w-0">

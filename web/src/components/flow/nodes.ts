@@ -11,7 +11,7 @@ import {
 
 // 流向图节点卡和连线的口径，全图和聚焦窄栏共用。
 
-// 连线状态：正常、失败、等待重试、没连通或没推过。
+// 连线状态：正常、失败、等待重试、未连通或未推送。
 export type EdgeState = 'ok' | 'fail' | 'warn' | 'idle'
 
 export const edgeClass: Record<EdgeState, string> = {
@@ -21,11 +21,16 @@ export const edgeClass: Record<EdgeState, string> = {
   idle: 'stroke-(--edge-idle) [stroke-dasharray:3_5]',
 }
 
-export type Badge = { label: string; tone: Tone }
+export type Badge = { label: string; tone: Tone; pulse?: boolean }
+
+export interface SourceBadgeOptions {
+  collecting?: boolean
+  repoUpdate?: boolean
+}
 
 const sourceOn = (flow: Flow, id: number) => flow.sources.find((s) => s.id === id)?.enabled
 
-// 推送规则的连线状态：规则、目的地、来源任何一个停用都算没连通。
+// 推送规则的连线状态：规则、目的地、来源任何一个停用都算未连通。
 export function bindingState(flow: Flow, b: FlowBinding): EdgeState {
   if (!b.enabled || !sourceOn(flow, b.source_id)) return 'idle'
   if (b.state === 'success') return 'ok'
@@ -34,31 +39,47 @@ export function bindingState(flow: Flow, b: FlowBinding): EdgeState {
   return 'idle'
 }
 
-// 设备到来源的连线：手机连上过平台、来源也启用才算通。
+// 设备到来源的连线：设备已连通且来源启用才算连通。
 export function coverState(flow: Flow, d: FlowDevice, sourceID: number): EdgeState {
   return d.status === 'connected' && sourceOn(flow, sourceID) ? 'ok' : 'idle'
 }
 
-// 设备的安装状态和订阅列表用同一套说法。
+// 已下载加密订阅文件、等待在客户端填入传输密钥。
+export function isDeviceAwaitingKey(d: FlowDevice): boolean {
+  return d.status === 'installed' && d.transport_mode === 'sealed'
+}
+
+// 设备的安装与连通状态徽章。
 export function deviceBadges(d: FlowDevice): Badge[] {
-  const out: Badge[] = [subscriptionStatus[d.status]]
-  if (d.outdated) out.push({ label: '规则过时', tone: 'warning' })
+  const out: Badge[] = []
+  if (isDeviceAwaitingKey(d)) {
+    out.push({ label: '待填写密钥', tone: 'warning' })
+  } else if (d.status === 'installed') {
+    out.push({ label: '未连通', tone: 'info' })
+  } else {
+    out.push(subscriptionStatus[d.status])
+  }
+  if (d.outdated) out.push({ label: '待更新', tone: 'warning' })
   return out
 }
 
 const stopped: Badge = { label: '已停用', tone: 'neutral' }
 
-// 来源上要处理的事：推送失败、有值待审核、有值已过期。
-export function sourceAlerts(s: OverviewSource): Badge[] {
+// 来源上的状态与待处理徽章：收集中、推送失败、已失效、待审核、已过期、已驳回与仓库更新。
+export function sourceAlerts(s: OverviewSource, opts?: SourceBadgeOptions): Badge[] {
   const out: Badge[] = []
+  if (opts?.collecting) out.push({ label: '收集中', tone: 'info', pulse: true })
   if (s.push_failed) out.push({ label: '推送失败', tone: 'danger' })
+  if (s.invalid) out.push({ label: '已失效', tone: 'danger' })
   if (s.pending_review) out.push({ label: `${s.pending_review} 个待审核`, tone: 'warning' })
   if (s.expired) out.push({ label: '已过期', tone: 'danger' })
+  if (s.rejected) out.push({ label: `${s.rejected} 个已驳回`, tone: 'warning' })
+  if (opts?.repoUpdate) out.push({ label: '有新版本', tone: 'slate' })
   return out
 }
 
-export function sourceBadges(s: OverviewSource): Badge[] {
-  return s.enabled ? sourceAlerts(s) : [stopped, ...sourceAlerts(s)]
+export function sourceBadges(s: OverviewSource, opts?: SourceBadgeOptions): Badge[] {
+  return s.enabled ? sourceAlerts(s, opts) : [stopped, ...sourceAlerts(s, opts)]
 }
 
 export function expiryTone(v?: string | null): 'danger' | 'warning' | undefined {
@@ -99,7 +120,7 @@ export function bindingBadges(b: FlowBinding, peerEnabled = true): Badge[] {
 }
 
 // 目的地的徽章看推到它的各条连线：有失败算失败，其次等待重试；有一条推成功过就算正常，
-// 不因为另一条还没推过就显示“还没推过”。
+// 不因为另一条尚未推送就显示为未推送。
 export function destBadges(flow: Flow, d: FlowDestination): Badge[] {
   if (!d.enabled) return [stopped]
   const states = flow.bindings

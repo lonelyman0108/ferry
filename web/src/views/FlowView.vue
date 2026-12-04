@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { ArrowRightIcon, SparklesIcon } from '@lucide/vue'
+import { ArrowDownIcon, ArrowRightIcon, PlusIcon, SparklesIcon } from '@lucide/vue'
 import { onKeyStroke } from '@vueuse/core'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { type RouteLocationRaw, useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 
-import { errorText } from '@/api'
+import { api, errorText } from '@/api'
 import DestinationDetail from '@/components/detail/DestinationDetail.vue'
 import DeviceDetail from '@/components/detail/DeviceDetail.vue'
 import SourceDetail from '@/components/detail/SourceDetail.vue'
@@ -14,11 +14,17 @@ import FocusRail from '@/components/flow/FocusRail.vue'
 import InboxPanel from '@/components/flow/InboxPanel.vue'
 import MiniChain from '@/components/flow/MiniChain.vue'
 import { type FocusKind, nodeKey } from '@/components/flow/nodes'
+import StatusBadge from '@/components/StatusBadge.vue'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { crumbTail } from '@/lib/crumb'
+import { icons } from '@/lib/icons'
 import { useFlow } from '@/stores/flow'
+import { useInbox } from '@/stores/inbox'
 import { useOverview } from '@/stores/overview'
+import type { Repo, RepoItem, SourceSummary, Subscription } from '@/types'
+import SourceDiffDialog from '@/views/sources/SourceDiffDialog.vue'
+import SubscriptionInstallDialog from '@/views/SubscriptionInstallDialog.vue'
 
 // 总览与聚焦共用这一页。总览：整页是一张流向图，左上角浮着收件箱，窄于 1280 时收件箱放在图的上面。
 // 聚焦（/sources/:id、/subscriptions/:id、/destinations/:id）：图收成左侧窄栏，只留相关节点，详情占主体；
@@ -28,47 +34,113 @@ const route = useRoute()
 const router = useRouter()
 const overview = useOverview()
 const flow = useFlow()
+const inbox = useInbox()
 
-const inboxOpen = ref(true)
+// 待处理智能折叠：无待处理项时默认收起释放画布宽度，出现待处理项时自动展开；支持随时手动切换。
+const inboxOpen = ref(route.query.inbox === 'open')
+let inboxInitialized = false
+let prevActionCount = 0
+
+watch(
+  () => overview.summary,
+  (s) => {
+    if (!s) return
+    if (!inboxInitialized) {
+      inboxInitialized = true
+      if (route.query.inbox === 'open') {
+        inboxOpen.value = true
+      } else {
+        inboxOpen.value = s.action > 0
+      }
+    } else if (prevActionCount === 0 && s.action > 0) {
+      inboxOpen.value = true
+    }
+    prevActionCount = s.action
+  },
+  { immediate: true },
+)
+
 watch(
   () => route.query.inbox,
   (v) => {
     if (v === 'open') inboxOpen.value = true
   },
-  { immediate: true },
+)
+
+watch(
+  () => inbox.openNonce,
+  () => {
+    inboxOpen.value = true
+  },
 )
 
 async function load(quiet = false) {
   try {
-    await Promise.all([overview.load(false), flow.load()])
+    await flow.load()
   } catch (e) {
     if (!quiet) toast.error(errorText(e))
   }
 }
 
-let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   void load()
-  timer = setInterval(() => void load(true), 60_000)
 })
 onUnmounted(() => {
-  clearInterval(timer)
   crumbTail.value = null
 })
 
-// 新装好的实例按顺序引导，一次只提示第一件没做的事。
+// ---- 收件箱就地弹窗（订阅安装引导、仓库差异对比） ----
+const installSub = ref<Subscription | null>(null)
+const installSources = ref<SourceSummary[]>([])
+const diffState = ref<{ open: boolean; repo: Repo | null; item: RepoItem | null }>({
+  open: false,
+  repo: null,
+  item: null,
+})
+
+async function openInstall(subId: number) {
+  try {
+    const [subRes, srcRes] = await Promise.all([
+      api.get<Subscription>(`/subscriptions/${subId}`),
+      installSources.value.length
+        ? Promise.resolve({ data: installSources.value })
+        : api.get<SourceSummary[]>('/sources'),
+    ])
+    installSources.value = srcRes.data
+    installSub.value = subRes.data
+  } catch (e) {
+    toast.error(errorText(e))
+  }
+}
+
+async function openDiff(sourceId: number, repoId: number, key: string) {
+  try {
+    let sourceKey = key || flow.data?.sources.find((s) => s.id === sourceId)?.key || ''
+    if (!sourceKey) {
+      sourceKey = (await api.get<{ key: string }>(`/sources/${sourceId}`)).data.key
+    }
+    const [reposRes, itemRes] = await Promise.all([
+      api.get<Repo[]>('/repos'),
+      api.get<RepoItem>(`/repos/${repoId}/items/${encodeURIComponent(sourceKey)}`),
+    ])
+    const repo = reposRes.data.find((r) => r.id === repoId) ?? null
+    if (!repo) {
+      toast.error('未找到对应仓库')
+      return
+    }
+    diffState.value = { open: true, repo, item: itemRes.data }
+  } catch (e) {
+    toast.error(errorText(e))
+  }
+}
+
+// 已有来源后按顺序引导后续环节，一次只提示第一项未完成配置；无来源时直接展示三列空状态骨架。
 const nextStep = computed<{ text: string; action: string; to: RouteLocationRaw } | null>(() => {
   const c = overview.data?.counts
-  if (!c) return null
-  if (!c.sources)
-    return {
-      text: '新建来源，配置目标 App 的请求匹配与字段读取规则。',
-      action: '新建来源',
-      to: '/sources/new',
-    }
+  if (!c || !c.sources) return null
   if (!c.subscriptions)
     return {
-      text: '新建订阅，并安装到设备的代理客户端。',
+      text: '新建订阅，并安装至设备的代理客户端。',
       action: '新建订阅',
       to: '/subscriptions',
     }
@@ -172,10 +244,10 @@ watch(focusKey, () => void nextTick(() => requestAnimationFrame(play)), { flush:
     >
       <h1 class="sr-only">总览</h1>
 
-      <!-- 窄于 1280 时自上而下：引导条、收件箱、流向图；宽屏上收件箱浮在左上角（相对外层定位），引导条和图让出左侧位置 -->
+      <!-- 窄于 1280 时自上而下：引导条、收件箱、流向图；宽屏上收件箱浮在左上角，展开时画布让出左侧，收起时画布居中 -->
       <div
-        class="transition-[padding] duration-300 xl:pt-10"
-        :class="inboxOpen ? 'xl:pl-[372px]' : 'xl:pt-20 xl:pl-8'"
+        class="transition-[padding] duration-300"
+        :class="inboxOpen ? 'xl:pt-10 xl:pl-[372px]' : 'xl:pt-16'"
       >
         <div
           v-if="nextStep"
@@ -190,10 +262,16 @@ watch(focusKey, () => void nextTick(() => requestAnimationFrame(play)), { flush:
 
         <div
           v-if="overview.data"
-          class="mb-6 max-w-xl xl:absolute xl:top-4 xl:left-4 xl:z-10 xl:mb-0 xl:flex xl:max-h-[calc(100svh-8rem)] xl:w-[340px] xl:flex-col"
-          :class="!inboxOpen && 'xl:w-auto'"
+          class="mb-6 max-w-xl xl:absolute xl:top-4 xl:left-4 xl:z-10 xl:mb-0 xl:flex xl:max-h-[calc(100svh-8rem)] xl:flex-col"
+          :class="inboxOpen ? 'xl:w-[340px]' : 'xl:w-auto'"
         >
-          <InboxPanel v-model:open="inboxOpen" :items="overview.data.items" @changed="load(true)" />
+          <InboxPanel
+            v-model:open="inboxOpen"
+            :items="overview.data.items"
+            @changed="load(true)"
+            @install="openInstall"
+            @diff="openDiff"
+          />
         </div>
 
         <FlowCanvas
@@ -201,13 +279,84 @@ watch(focusKey, () => void nextTick(() => requestAnimationFrame(play)), { flush:
           :flow="flow.data"
           class="mx-auto max-w-5xl"
           @select="select"
+          @changed="load(true)"
         >
           <template v-if="overview.data" #summary>
             {{ overview.data.counts.identities }} 个身份 ·
             {{ overview.data.counts.bindings }} 条推送规则
           </template>
         </FlowCanvas>
-        <div v-else-if="!flow.data" class="@container mx-auto max-w-5xl">
+
+        <!-- 无来源时的三列引导骨架 -->
+        <section
+          v-else-if="flow.data && !flow.data.sources.length"
+          class="mx-auto max-w-4xl py-6 md:py-12"
+          aria-label="初始化引导"
+        >
+          <div class="mb-8 text-center">
+            <h2 class="text-lg font-semibold">暂无来源</h2>
+            <p class="text-muted-foreground mt-1 text-sm">
+              添加来源后，登录态将按设备订阅、来源与目的地三个环节自动完成回传与推送。
+            </p>
+          </div>
+
+          <div class="grid items-center gap-3 md:grid-cols-[1fr_auto_1fr_auto_1fr] md:gap-4">
+            <div class="bg-card/70 rounded-xl border border-dashed p-5">
+              <div class="text-muted-foreground mb-3 flex items-center gap-2 text-xs font-medium">
+                <component :is="icons.subscription" class="size-4" />
+                <span>设备 · 订阅</span>
+              </div>
+              <p class="text-sm font-medium">安装代理订阅</p>
+              <p class="text-muted-foreground mt-1 text-xs leading-relaxed">
+                在设备的代理客户端安装订阅，匹配目标应用请求并回传登录态。
+              </p>
+            </div>
+
+            <div class="text-muted-foreground flex justify-center" aria-hidden="true">
+              <ArrowDownIcon class="size-4 md:hidden" />
+              <ArrowRightIcon class="hidden size-4 md:block" />
+            </div>
+
+            <div class="bg-card border-primary/40 ring-primary/10 rounded-xl border p-5 ring-4">
+              <div class="mb-3 flex items-center justify-between gap-2 text-xs font-medium">
+                <span class="text-primary flex items-center gap-2">
+                  <component :is="icons.source" class="size-4" />
+                  <span>来源</span>
+                </span>
+                <StatusBadge tone="primary">第一步</StatusBadge>
+              </div>
+              <p class="text-sm font-medium">配置读取规则</p>
+              <p class="text-muted-foreground mt-1 text-xs leading-relaxed">
+                定义请求匹配规则、字段读取方式、有效性检测与输出变量。
+              </p>
+            </div>
+
+            <div class="text-muted-foreground flex justify-center" aria-hidden="true">
+              <ArrowDownIcon class="size-4 md:hidden" />
+              <ArrowRightIcon class="hidden size-4 md:block" />
+            </div>
+
+            <div class="bg-card/70 rounded-xl border border-dashed p-5">
+              <div class="text-muted-foreground mb-3 flex items-center gap-2 text-xs font-medium">
+                <component :is="icons.destination" class="size-4" />
+                <span>目的地</span>
+              </div>
+              <p class="text-sm font-medium">配置推送规则</p>
+              <p class="text-muted-foreground mt-1 text-xs leading-relaxed">
+                将生效的登录态自动推送至青龙或 Webhook 目的地。
+              </p>
+            </div>
+          </div>
+
+          <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+            <Button @click="router.push('/sources/hub')"> 从仓库导入来源<ArrowRightIcon /> </Button>
+            <Button variant="outline" @click="router.push('/sources/new')">
+              <PlusIcon /> 新建自定义来源
+            </Button>
+          </div>
+        </section>
+
+        <div v-else class="@container mx-auto max-w-5xl">
           <div class="grid gap-10 @flow:grid-cols-3">
             <Skeleton v-for="i in 3" :key="i" class="h-64 rounded-xl" />
           </div>
@@ -274,5 +423,24 @@ watch(focusKey, () => void nextTick(() => requestAnimationFrame(play)), { flush:
         </div>
       </Transition>
     </div>
+
+    <SubscriptionInstallDialog
+      :subscription="installSub"
+      :sources="installSources"
+      @close="installSub = null"
+      @updated="
+        (s) => {
+          installSub = s
+          void load(true)
+        }
+      "
+    />
+    <SourceDiffDialog
+      :open="diffState.open"
+      :repo="diffState.repo"
+      :item="diffState.item"
+      @close="diffState = { open: false, repo: null, item: null }"
+      @updated="load(true)"
+    />
   </div>
 </template>
