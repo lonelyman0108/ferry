@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
 
 	"github.com/lonelyman0108/ferry/internal/ghnet"
 	"github.com/lonelyman0108/ferry/internal/probe"
@@ -576,8 +577,12 @@ func (s *Server) handleImportSource(w http.ResponseWriter, r *http.Request) {
 
 		case conflictOverwrite:
 			var existing store.Source
-			err := s.store().DB.WithContext(r.Context()).Where("`key` = ?", d.Key).First(&existing).Error
-			if err != nil {
+			err := s.store().DB.WithContext(r.Context()).Where(map[string]any{"key": d.Key}).First(&existing).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				s.internalError(w, r, err)
+				return
+			}
+			if errors.Is(err, gorm.ErrRecordNotFound) {
 				created, cerr := source.Create(r.Context(), s.store().DB, d)
 				if cerr != nil {
 					res.Error = cerr.Error()
@@ -654,6 +659,48 @@ func (s *Server) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, identityFrom(r.Context()).actor(), "source.update", "source:"+x.Key, "")
 	s.checkMitm(r.Context())
 	writeJSON(w, http.StatusOK, viewSource(x))
+}
+
+type patchSourceInput struct {
+	Enabled *bool `json:"enabled"`
+}
+
+func (s *Server) handlePatchSource(w http.ResponseWriter, r *http.Request) {
+	id, ok := sourceID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "来源 ID 不合法")
+		return
+	}
+	var in patchSourceInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if in.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "缺少 enabled 字段")
+		return
+	}
+	ctx := r.Context()
+	x, err := source.Load(ctx, s.store().DB, id)
+	if err != nil {
+		s.writeSourceError(w, r, err)
+		return
+	}
+	changed := x.Enabled != *in.Enabled
+	now := s.now()
+	if err := s.store().DB.WithContext(ctx).Model(&store.Source{}).Where("id = ?", id).Updates(map[string]any{
+		"enabled":    *in.Enabled,
+		"updated_at": now,
+	}).Error; err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	x.Enabled = *in.Enabled
+	x.UpdatedAt = now
+	s.audit(r, identityFrom(ctx).actor(), "source.update", "source:"+x.Key, fmt.Sprintf("enabled=%v", x.Enabled))
+	if changed {
+		s.checkMitm(ctx)
+	}
+	writeJSON(w, http.StatusOK, viewSource(x, s.loadRepoMap(ctx)))
 }
 
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {

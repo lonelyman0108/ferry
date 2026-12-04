@@ -10,12 +10,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lonelyman0108/ferry/internal/config"
 	"github.com/lonelyman0108/ferry/internal/events"
 	"github.com/lonelyman0108/ferry/internal/probe"
+	"github.com/lonelyman0108/ferry/internal/rules"
 	"github.com/lonelyman0108/ferry/internal/secret"
 	"github.com/lonelyman0108/ferry/internal/source"
 	"github.com/lonelyman0108/ferry/internal/store"
@@ -447,5 +450,324 @@ func TestProcessNow(t *testing.T) {
 	}
 	if _, err := e.svc.ProcessNow(context.Background(), 999); !errors.Is(err, ErrBatchNotFound) {
 		t.Errorf("不存在的批次 = %v", err)
+	}
+}
+
+func TestMultiAccountSwitchAndBatchIsolation(t *testing.T) {
+	zero := 0
+	doc := source.Doc{
+		Key: "shop", Name: "多账号示例", IdentityField: "uid", MergeWindow: &zero,
+		Matchers: []source.MatcherDoc{{Name: "api", Host: "api.shop.example.com"}},
+		Fields: []source.FieldDoc{
+			{Key: "uid", In: "cookie", Path: "uid"},
+			{Key: "token", In: "cookie", Path: "token", Sensitive: true},
+		},
+	}
+	e := newEnv(t, doc)
+
+	// Alice 首次登录，随后切到 Bob，再切回 Alice 并刷新 token（uid 未变）。
+	e.sync("shop", map[string]string{"uid": "alice", "token": "tokAliceFirst"})
+	e.sync("shop", map[string]string{"uid": "bob", "token": "tokBobFirst"})
+	if r := e.sync("shop", map[string]string{"uid": "alice", "token": "tokAliceSecond"}); r.Result != ResultAccepted {
+		t.Fatalf("切回 Alice 刷新 token = %+v", r)
+	}
+
+	aliceCur := e.current("alice")
+	bobCur := e.current("bob")
+	if aliceCur["token"] != "tokAliceSecond" || aliceCur["uid"] != "alice" {
+		t.Errorf("Alice 刷新后当前值错误：%v", aliceCur)
+	}
+	if bobCur["token"] != "tokBobFirst" || bobCur["uid"] != "bob" {
+		t.Errorf("Bob 不应被 Alice 的新 token 覆盖：%v", bobCur)
+	}
+
+	// Alice 紧接着回传未变化的值，应当更新 Alice 的最近回传时间而非 Bob，且结果为 unchanged。
+	e.now = e.now.Add(2 * time.Minute)
+	if r := e.sync("shop", map[string]string{"uid": "alice", "token": "tokAliceSecond"}); r.Result != ResultUnchanged {
+		t.Errorf("Alice 重复回传应为 unchanged：%+v", r)
+	}
+	var aliceIdent, bobIdent store.Identity
+	e.svc.DB.Where(map[string]any{"key": "alice"}).First(&aliceIdent)
+	e.svc.DB.Where(map[string]any{"key": "bob"}).First(&bobIdent)
+	if !aliceIdent.LastSeenAt.Equal(e.now) || bobIdent.LastSeenAt.Equal(e.now) {
+		t.Errorf("未变化回传应只更新 Alice 时间：alice=%v bob=%v now=%v", aliceIdent.LastSeenAt, bobIdent.LastSeenAt, e.now)
+	}
+
+	// 合并窗口大于 0 时，不同账号在同一窗口内的半成品回传不得并入同一批次。
+	win := 60
+	docWin := source.Doc{
+		Key: "shopwin", Name: "合并窗口隔离", IdentityField: "uid", MergeWindow: &win,
+		Matchers: []source.MatcherDoc{{Name: "api", Host: "win.shop.example.com"}},
+		Fields: []source.FieldDoc{
+			{Key: "uid", In: "cookie", Path: "uid"},
+			{Key: "token", In: "cookie", Path: "token", Sensitive: true},
+			{Key: "extra", In: "header", Path: "X-Extra"},
+		},
+	}
+	eWin := newEnv(t, docWin)
+	eWin.sync("shopwin", map[string]string{"uid": "alice", "token": "tokAliceWin"})
+	eWin.sync("shopwin", map[string]string{"uid": "bob", "token": "tokBobWin"})
+	var collecting int64
+	eWin.svc.DB.Model(&store.Batch{}).Where("status = ?", store.BatchCollecting).Count(&collecting)
+	if collecting != 2 {
+		t.Fatalf("两个账号应各自拥有独立的收集批次，实际 %d", collecting)
+	}
+	eWin.sync("shopwin", map[string]string{"uid": "alice", "extra": "extAlice"})
+	eWin.sync("shopwin", map[string]string{"uid": "bob", "extra": "extBob"})
+	if cur := eWin.current("alice"); cur["token"] != "tokAliceWin" || cur["extra"] != "extAlice" {
+		t.Errorf("窗口隔离后 Alice 当前值错误：%v", cur)
+	}
+	if cur := eWin.current("bob"); cur["token"] != "tokBobWin" || cur["extra"] != "extBob" {
+		t.Errorf("窗口隔离后 Bob 当前值错误：%v", cur)
+	}
+}
+
+func TestSharedFieldAcrossAccounts(t *testing.T) {
+	zero := 0
+	doc := source.Doc{
+		Key: "shared", Name: "共享设备字段", IdentityField: "uid", MergeWindow: &zero,
+		Matchers: []source.MatcherDoc{{Name: "api", Host: "api.shared.example.com"}},
+		Fields: []source.FieldDoc{
+			{Key: "uid", In: "header", Path: "X-Uid"},
+			{Key: "token", In: "header", Path: "Authorization", Sensitive: true},
+			{Key: "device_id", In: "body_json", Path: "deviceId"},
+		},
+		Outputs: []source.OutputDoc{
+			{Name: "APP_CRED", Template: "{{.token}}&{{.device_id}}"},
+		},
+	}
+	e := newEnv(t, doc)
+
+	const sharedDev = "DEV-SHARED-PHONE"
+	e.sync("shared", map[string]string{"uid": "alice", "token": "tokAlice", "device_id": sharedDev})
+	e.sync("shared", map[string]string{"uid": "bob", "token": "tokBob", "device_id": sharedDev})
+
+	tpl, err := rules.ParseTemplate(doc.Outputs[0].Template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		"alice": "tokAlice&" + sharedDev,
+		"bob":   "tokBob&" + sharedDev,
+	} {
+		cur := e.current(name)
+		if cur["device_id"] != sharedDev {
+			t.Errorf("%s 缺少共享字段 device_id：%v", name, cur)
+		}
+		rendered, err := tpl.Render(cur)
+		if err != nil || rendered != want {
+			t.Errorf("%s 输出模板渲染失败：got=%q err=%v want=%q", name, rendered, err, want)
+		}
+	}
+
+	// Bob 先单独回传 uid 与 token，再在不带 uid 的后续请求里回传共享 device_id，仍须写入 Bob。
+	eSplit := newEnv(t, doc)
+	eSplit.sync("shared", map[string]string{"uid": "alice", "token": "tokAlice", "device_id": sharedDev})
+	eSplit.sync("shared", map[string]string{"uid": "bob", "token": "tokBob"})
+	if r := eSplit.sync("shared", map[string]string{"device_id": sharedDev}); r.Result != ResultAccepted {
+		t.Fatalf("Bob 补传共享 device_id 不应被跨身份跳过：%+v", r)
+	}
+	if cur := eSplit.current("bob"); cur["device_id"] != sharedDev {
+		t.Errorf("Bob 补传后缺少 device_id：%v", cur)
+	}
+
+	// 依赖主动探测定身份的来源，同设备两账号共享 device_id 时也不能跳过第二个账号的 device_id。
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "tokAliceProbe", "tokAliceProbeNew":
+			_, _ = w.Write([]byte(`{"code":0,"user":"alice"}`))
+		case "tokBobProbe":
+			_, _ = w.Write([]byte(`{"code":0,"user":"bob"}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":401}`))
+		}
+	}))
+	defer ts.Close()
+
+	probeDoc := source.Doc{
+		Key: "probeshared", Name: "探测共享字段", MergeWindow: &zero,
+		Matchers: []source.MatcherDoc{{Name: "api", Host: "api.probe.example.com"}},
+		Fields: []source.FieldDoc{
+			{Key: "token", In: "header", Path: "Authorization", Sensitive: true},
+			{Key: "device_id", In: "body_json", Path: "deviceId"},
+		},
+		Outputs: []source.OutputDoc{
+			{Name: "PROBE_CRED", Template: "{{.token}}&{{.device_id}}"},
+		},
+		Probe: &probe.Spec{
+			URL:      ts.URL + "/me",
+			Headers:  map[string]string{"Authorization": "{{.token}}"},
+			Expect:   "status == 200 && json.code == 0",
+			Identity: "json.user",
+			Timeout:  2,
+		},
+	}
+	eProbe := newEnv(t, probeDoc)
+	eProbe.sync("probeshared", map[string]string{"token": "tokAliceProbe", "device_id": sharedDev})
+	eProbe.sync("probeshared", map[string]string{"token": "tokBobProbe", "device_id": sharedDev})
+	if cur := eProbe.current("bob"); cur["token"] != "tokBobProbe" || cur["device_id"] != sharedDev {
+		t.Errorf("探测来源中 Bob 缺少共享字段：%v", cur)
+	}
+	// Alice 刷新 token 且 device_id 不变：Alice 更新 token，且不会为 device_id 制造重复版本。
+	eProbe.sync("probeshared", map[string]string{"token": "tokAliceProbeNew", "device_id": sharedDev})
+	if cur := eProbe.current("alice"); cur["token"] != "tokAliceProbeNew" || cur["device_id"] != sharedDev {
+		t.Errorf("探测来源中 Alice 刷新后当前值错误：%v", cur)
+	}
+	var aliceIdent store.Identity
+	eProbe.svc.DB.Where(map[string]any{"key": "alice"}).First(&aliceIdent)
+	var devField store.Field
+	eProbe.svc.DB.Where(map[string]any{"key": "device_id"}).First(&devField)
+	var devVerCount int64
+	eProbe.svc.DB.Model(&store.Version{}).Where("identity_id = ? AND field_id = ?", aliceIdent.ID, devField.ID).Count(&devVerCount)
+	if devVerCount != 1 {
+		t.Errorf("Alice 的 device_id 不应产生重复版本，实际 %d 条", devVerCount)
+	}
+}
+
+func TestConcurrentSyncDuringProbe(t *testing.T) {
+	inProbe := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var probeCalls atomic.Int32
+	var inProbeOnce sync.Once
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeCalls.Add(1)
+		if r.Header.Get("Authorization") == "tokSlowFirst" {
+			inProbeOnce.Do(func() { close(inProbe) })
+			<-releaseProbe
+		}
+		_, _ = w.Write([]byte(`{"code":0,"user":"alice"}`))
+	}))
+	defer ts.Close()
+
+	win := 60
+	doc := source.Doc{
+		Key: "slowsvc", Name: "慢探测服务", MergeWindow: &win,
+		Matchers: []source.MatcherDoc{{Name: "api", Host: "api.slow.example.com"}},
+		Fields: []source.FieldDoc{
+			{Key: "token", In: "header", Path: "Authorization", Sensitive: true},
+			{Key: "device_id", In: "body_json", Path: "deviceId"},
+		},
+		Probe: &probe.Spec{
+			URL:      ts.URL + "/check",
+			Headers:  map[string]string{"Authorization": "{{.token}}"},
+			Expect:   "status == 200 && json.code == 0",
+			Identity: "json.user",
+			Timeout:  5,
+		},
+	}
+
+	e := newEnv(t, doc)
+	// 用带锁的时钟与事件列表，确保并发测试在 -race 下无数据竞争。
+	var clockMu sync.Mutex
+	curNow := e.now
+	e.svc.Now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	var evMu sync.Mutex
+	bus := &events.Bus{}
+	bus.Subscribe(func(ev events.Event) {
+		evMu.Lock()
+		e.evs = append(e.evs, ev)
+		evMu.Unlock()
+	})
+	e.svc.Bus = bus
+
+	// 首次回传仅带 token，进入收集中的首个批次。
+	if r := e.sync("slowsvc", map[string]string{"token": "tokSlowFirst"}); r.Result != ResultAccepted {
+		t.Fatalf("首次回传 = %+v", r)
+	}
+	var firstBatch store.Batch
+	if err := e.svc.DB.Order("id ASC").First(&firstBatch).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 后台 goroutine 立即处理首个批次，并卡在慢探测 HTTP 请求里。
+	procDone := make(chan error, 1)
+	go func() {
+		done, err := e.svc.ProcessNow(context.Background(), firstBatch.ID)
+		if err == nil && !done {
+			err = errors.New("首个批次未被认领")
+		}
+		procDone <- err
+	}()
+
+	select {
+	case <-inProbe:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待进入探测超时")
+	}
+
+	// 探测进行中时，首个批次状态应已原子切换为 processing，重复认领直接返回 false。
+	var midBatch store.Batch
+	if err := e.svc.DB.First(&midBatch, firstBatch.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if midBatch.Status != store.BatchProcessing {
+		t.Errorf("探测进行中批次状态 = %q，期望 %q", midBatch.Status, store.BatchProcessing)
+	}
+	if claimedAgain, err := e.svc.ProcessNow(context.Background(), firstBatch.ID); err != nil || claimedAgain {
+		t.Errorf("processing 中的批次不应被再次认领：claimed=%v err=%v", claimedAgain, err)
+	}
+	if calls := probeCalls.Load(); calls != 1 {
+		t.Errorf("重复认领不应触发第二次探测，实际探测次数 = %d", calls)
+	}
+
+	// 探测进行中时再来一条新回传：因为旧批次已不是 collecting，新值必须落入独立的新批次。
+	if r := e.sync("slowsvc", map[string]string{"device_id": "DEV-CONCURRENT"}); r.Result != ResultAccepted {
+		t.Fatalf("探测期间并发回传 = %+v", r)
+	}
+	var allBatches []store.Batch
+	if err := e.svc.DB.Order("id ASC").Find(&allBatches).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(allBatches) != 2 || allBatches[0].ID == allBatches[1].ID || allBatches[1].Status != store.BatchCollecting {
+		t.Fatalf("探测期间的新回传应落入独立的新收集批次：%+v", allBatches)
+	}
+
+	// 放行慢探测，等待首个批次完成。
+	close(releaseProbe)
+	if err := <-procDone; err != nil {
+		t.Fatalf("首个批次处理失败：%v", err)
+	}
+
+	// 推进时钟后由 ProcessDue 处理第二个批次；两个批次都应完成且没有任何残留的 pending 版本。
+	clockMu.Lock()
+	curNow = curNow.Add(2 * time.Minute)
+	clockMu.Unlock()
+	if n := e.process(); n != 1 {
+		t.Fatalf("应处理第二个批次，实际处理数 = %d", n)
+	}
+
+	var pendingCount int64
+	e.svc.DB.Model(&store.Version{}).Where("status = ?", store.VersionPending).Count(&pendingCount)
+	if pendingCount != 0 {
+		t.Errorf("不应残留 pending 版本，实际 %d", pendingCount)
+	}
+	e.svc.DB.Order("id ASC").Find(&allBatches)
+	for _, b := range allBatches {
+		if b.Status != store.BatchDone {
+			t.Errorf("批次 %d 状态 = %q，期望 done", b.ID, b.Status)
+		}
+	}
+	if cur := e.current("alice"); cur["token"] != "tokSlowFirst" || cur["device_id"] != "DEV-CONCURRENT" {
+		t.Errorf("并发回传全部处理后的当前值不对：%v", cur)
+	}
+
+	// 模拟进程异常退出遗留超时的 processing 批次，ProcessDue 应自动回收并完成处理。
+	e.sync("slowsvc", map[string]string{"device_id": "DEV-RECOVERED"})
+	var stuck store.Batch
+	e.svc.DB.Order("id DESC").First(&stuck)
+	staleTime := curNow.Add(-batchStuckAfter - time.Minute)
+	if err := e.svc.DB.Model(&stuck).Updates(map[string]any{"status": store.BatchProcessing, "processed_at": staleTime}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if n := e.process(); n != 1 {
+		t.Fatalf("超时的 processing 批次应被回收处理，实际处理数 = %d", n)
+	}
+	if cur := e.current("alice"); cur["device_id"] != "DEV-RECOVERED" {
+		t.Errorf("超时回收后当前值 = %v", cur)
 	}
 }

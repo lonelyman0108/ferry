@@ -199,7 +199,12 @@ func (s *Server) handleListPushes(w http.ResponseWriter, r *http.Request) {
 	q := db.Order("id DESC").Limit(100)
 	query := r.URL.Query()
 	if v := query.Get("binding"); v != "" {
-		q = q.Where("binding_id = ?", v)
+		id, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || id == 0 {
+			writeError(w, http.StatusBadRequest, "binding 不合法")
+			return
+		}
+		q = q.Where("binding_id = ?", id)
 	}
 	switch st := query.Get("status"); st {
 	case "":
@@ -212,7 +217,12 @@ func (s *Server) handleListPushes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if v := query.Get("destination"); v != "" {
-		q = q.Where("binding_id IN (?)", db.Model(&store.Binding{}).Select("id").Where("destination_id = ?", v))
+		id, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || id == 0 {
+			writeError(w, http.StatusBadRequest, "destination 不合法")
+			return
+		}
+		q = q.Where("binding_id IN (?)", db.Model(&store.Binding{}).Select("id").Where("destination_id = ?", id))
 	}
 	if key := query.Get("source"); key != "" {
 		var src store.Source

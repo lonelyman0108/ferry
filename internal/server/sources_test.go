@@ -399,6 +399,37 @@ func TestReposAndSourceOrigin(t *testing.T) {
 		t.Errorf("lane.Origin = %+v", lane.Origin)
 	}
 
+	// 通过 PATCH 启停带 origin 的已导入来源应直接成功，并保留 origin 信息。
+	var patched sourceView
+	if code := h.do("PATCH", "/api/v1/sources/"+itoa(srcID), map[string]any{"enabled": false}, &patched); code != 200 ||
+		patched.Enabled == nil || *patched.Enabled || patched.Origin == nil || patched.Origin.RepoID == nil || *patched.Origin.RepoID != repoID {
+		t.Fatalf("PATCH 停用导入来源 = %d %+v", code, patched)
+	}
+	patched = sourceView{}
+	if code := h.do("PATCH", "/api/v1/sources/"+itoa(srcID), map[string]any{"enabled": true}, &patched); code != 200 ||
+		patched.Enabled == nil || !*patched.Enabled || patched.Origin == nil {
+		t.Fatalf("PATCH 重新启用导入来源 = %d %+v", code, patched)
+	}
+	if code := h.do("PATCH", "/api/v1/sources/"+itoa(srcID), map[string]any{}, nil); code != 400 {
+		t.Errorf("PATCH 缺少 enabled = %d，期望 400", code)
+	}
+	if code := h.do("PATCH", "/api/v1/sources/"+itoa(srcID), map[string]any{"enabled": false, "origin": map[string]any{}}, nil); code != 400 {
+		t.Errorf("PATCH 带未知字段 = %d，期望 400", code)
+	}
+	if code := h.do("PATCH", "/api/v1/sources/99999", map[string]any{"enabled": false}, nil); code != 404 {
+		t.Errorf("PATCH 不存在的来源 = %d，期望 404", code)
+	}
+	var auditLogs []store.AuditLog
+	if code := h.do("GET", "/api/v1/audit?limit=5", nil, &auditLogs); code != 200 || len(auditLogs) == 0 || auditLogs[0].Action != "source.update" {
+		t.Errorf("PATCH 后应写入 source.update 审计：code=%d logs=%+v", code, auditLogs)
+	}
+	var readTok createdToken
+	h.do("POST", "/api/v1/tokens", map[string]string{"name": "patch-check"}, &readTok)
+	bearer := &harness{t: t, srv: h.srv, ts: h.ts, client: http.DefaultClient}
+	if code := bearer.do("PATCH", "/api/v1/sources/"+itoa(srcID), map[string]any{"enabled": false}, nil, "Authorization", "Bearer "+readTok.Token); code != 403 {
+		t.Errorf("API 令牌调用 PATCH 来源 = %d，期望 403", code)
+	}
+
 	// 停用并重新启用官方仓库。
 	disabled := false
 	var updatedRepo repoView

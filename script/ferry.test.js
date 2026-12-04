@@ -71,7 +71,7 @@ function fakeServer(opts = {}) {
     if (req.headers['X-Ferry-Subscription'] !== 'fs_tok') return { status: 401, headers: {}, body: '{}' };
     if (req.url.endsWith('/api/v1/rules')) {
       if (req.headers['If-None-Match'] === '"e1"') return { status: 304, headers: { ETag: '"e1"' }, body: '' };
-      return { status: 200, headers: { ETag: '"e1"' }, body: JSON.stringify(RULES) };
+      return { status: 200, headers: { ETag: '"e1"' }, body: JSON.stringify(opts.rules || RULES) };
     }
     if (req.url.endsWith('/api/v1/sync')) return { status: 200, headers: {}, body: '{"result":"accepted","message":"已保存新版本"}' };
     return { status: 404, headers: {}, body: '' };
@@ -460,4 +460,184 @@ test('loon：$argument 是对象（新参数语法）时照样走加密通道', 
   c.ctx.$argument = { base: BASE, fallback: '', kid: KID, mode: 'sealed', key: KEY };
   assertDoneOnce(await runScript(c));
   assert.deepEqual(server.ops(), ['ping', 'rules', 'sync']);
+});
+
+// ---------- 按字段去重与最短回传间隔 ----------
+
+function withClock(client, nowFn) {
+  class FakeDate extends Date {
+    static now() {
+      return nowFn();
+    }
+  }
+  client.ctx.Date = FakeDate;
+  return client;
+}
+
+const STATUS = {
+  method: 'GET',
+  url: 'https://cn-cbu-gateway.ninebot.com/portal/api/user-sign/v2/status',
+  headers: { authorization: 'eyJhbGciOiJIUzI1NiJ9.e30.sig' },
+};
+
+test('多匹配规则：新字段不被其他字段的最短间隔拦截，重复命中也不来回重传', async () => {
+  const server = fakeServer();
+  const store = new Map();
+  let now = 1700000000000;
+
+  // 第一次命中 gateway，只取到 authorization。
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...STATUS }), () => now)));
+  assert.equal(server.syncs().length, 1);
+  assert.deepEqual(JSON.parse(server.syncs()[0].body).fields, { authorization: 'eyJhbGciOiJIUzI1NiJ9.e30.sig' });
+  const rawFirst = store.get('ferry.last.ninebot');
+  assert.ok(rawFirst && !rawFirst.includes('eyJhbGciOiJIUzI1NiJ9'), '本地去重记录不能存原文');
+  const savedFirst = JSON.parse(rawFirst);
+  assert.equal(savedFirst.fields.authorization.at, now);
+  assert.equal(savedFirst.fields.device_id, undefined);
+
+  // 2 秒后（仍在 60 秒间隔内）命中 gateway + sign，新增 device_id 应立即回传。
+  now += 2000;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }), () => now)));
+  assert.equal(server.syncs().length, 2, '新增字段不应被已有字段的最短间隔拦住');
+  assert.deepEqual(JSON.parse(server.syncs()[1].body).fields, {
+    authorization: 'eyJhbGciOiJIUzI1NiJ9.e30.sig',
+    device_id: 'DEV-001',
+  });
+  const rawSecond = store.get('ferry.last.ninebot');
+  assert.ok(!rawSecond.includes('DEV-001') && !rawSecond.includes('eyJhbGciOiJIUzI1NiJ9'), '本地去重记录不能存原文');
+  const savedSecond = JSON.parse(rawSecond);
+  assert.equal(savedSecond.fields.authorization.at, 1700000000000, '未变化字段的冷却起点不应被其他字段重置');
+  assert.equal(savedSecond.fields.device_id.at, 1700000002000);
+
+  // 3 秒时再次只命中 gateway 且值未变，应去重，不与 sign 互相顶掉哈希。
+  now += 1000;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...STATUS }), () => now)));
+  assert.equal(server.syncs().length, 2, '重复命中 gateway 且值未变时应去重');
+
+  // 4 秒时再次命中 gateway + sign 且值未变，仍应去重。
+  now += 1000;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }), () => now)));
+  assert.equal(server.syncs().length, 2);
+});
+
+test('同字段间隔内变化仍按该字段自身冷却时间限流，且不影响其他字段', async () => {
+  const server = fakeServer();
+  const store = new Map();
+  let now = 1700000000000;
+
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...STATUS }), () => now)));
+  now += 2000;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }), () => now)));
+  assert.equal(server.syncs().length, 2);
+
+  // 10 秒时 authorization 变化，未满 60 秒间隔，应限流。
+  now = 1700000010000;
+  const rotatedStatus = { ...STATUS, headers: { authorization: 'eyJhbGciOiJIUzI1NiJ9.next.sig' } };
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, rotatedStatus), () => now)));
+  assert.equal(server.syncs().length, 2, '同一字段在最短间隔内变化应被限流');
+
+  // 15 秒时 device_id 变化，距自身上次上报仅 13 秒，应限流。
+  now = 1700000015000;
+  const rotatedDevice = { ...SIGN, body: '{"deviceId":"DEV-002"}' };
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, rotatedDevice), () => now)));
+  assert.equal(server.syncs().length, 2, 'device_id 自身间隔内变化应被限流');
+
+  // 60 秒时距 authorization 上次上报已满 60 秒，应放行并保留 device_id 记录。
+  now = 1700000060000;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, rotatedStatus), () => now)));
+  assert.equal(server.syncs().length, 3);
+  assert.deepEqual(JSON.parse(server.syncs()[2].body).fields, { authorization: 'eyJhbGciOiJIUzI1NiJ9.next.sig' });
+  const afterAuth = JSON.parse(store.get('ferry.last.ninebot'));
+  assert.ok(afterAuth.fields.device_id, '只回传部分字段时应保留同来源其他字段的记录');
+
+  // 61 秒时带上已更新的 authorization 和未变化的 device_id，应去重。
+  now = 1700000061000;
+  const sameDeviceNewAuth = { ...SIGN, headers: { ...SIGN.headers, authorization: 'eyJhbGciOiJIUzI1NiJ9.next.sig' } };
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, sameDeviceNewAuth), () => now)));
+  assert.equal(server.syncs().length, 3);
+
+  // 62 秒时距 device_id 上次上报（2 秒）已满 60 秒，即使 authorization 刚在 2 秒前上报，device_id 变化仍应放行。
+  now = 1700000062000;
+  const newDeviceNewAuth = { ...rotatedDevice, headers: { ...SIGN.headers, authorization: 'eyJhbGciOiJIUzI1NiJ9.next.sig' } };
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, newDeviceNewAuth), () => now)));
+  assert.equal(server.syncs().length, 4);
+  assert.deepEqual(JSON.parse(server.syncs()[3].body).fields, {
+    authorization: 'eyJhbGciOiJIUzI1NiJ9.next.sig',
+    device_id: 'DEV-002',
+  });
+});
+
+test('最短间隔为 0 时多匹配规则交替命中不发生哈希乒乓', async () => {
+  const splitRules = {
+    sources: [
+      {
+        key: 'split',
+        name: '双规则来源',
+        notify: 'always',
+        min_interval: 0,
+        matchers: [
+          { name: 'alpha', host: 'api.example.com', path: '^/alpha$' },
+          { name: 'beta', host: 'api.example.com', path: '^/beta$' },
+        ],
+        fields: [
+          { key: 'field_alpha', matcher: 'alpha', in: 'header', path: 'X-Alpha' },
+          { key: 'field_beta', matcher: 'beta', in: 'header', path: 'X-Beta' },
+        ],
+      },
+    ],
+  };
+  const server = fakeServer({ rules: splitRules });
+  const store = new Map();
+  let now = 1700000000000;
+  const reqAlpha = { method: 'GET', url: 'https://api.example.com/alpha', headers: { 'X-Alpha': 'aaa' } };
+  const reqBeta = { method: 'GET', url: 'https://api.example.com/beta', headers: { 'X-Beta': 'bbb' } };
+
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, reqAlpha), () => now)));
+  now += 500;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, reqBeta), () => now)));
+  assert.equal(server.syncs().length, 2);
+
+  // 交替重复命中两个规则且值不变，应全部去重。
+  now += 500;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, reqAlpha), () => now)));
+  now += 500;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, reqBeta), () => now)));
+  assert.equal(server.syncs().length, 2, '交替命中不同规则且值未变不应反复回传');
+
+  // 值变化时因间隔为 0 应立即回传，且不影响另一字段的去重。
+  now += 500;
+  const reqAlphaNext = { method: 'GET', url: 'https://api.example.com/alpha', headers: { 'X-Alpha': 'aaa-next' } };
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, reqAlphaNext), () => now)));
+  assert.equal(server.syncs().length, 3);
+  now += 500;
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, reqBeta), () => now)));
+  assert.equal(server.syncs().length, 3);
+});
+
+test('旧版来源级去重记录与异常存储数据兼容迁移且不抛错', async () => {
+  const baseTime = 1700000000000;
+  const samples = [
+    JSON.stringify({ hash: 'deadbeef', at: baseTime }),
+    '[]',
+    '123',
+    '{"fields":"bad"}',
+    '{"fields":{"authorization":null,"device_id":{"hash":1,"at":"bad"}}}',
+  ];
+
+  for (const legacy of samples) {
+    const server = fakeServer();
+    let now = baseTime + 1000;
+    const store = new Map([['ferry.last.ninebot', legacy]]);
+    assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }), () => now)));
+    assert.equal(server.syncs().length, 1, legacy);
+    const migrated = JSON.parse(store.get('ferry.last.ninebot'));
+    assert.equal(typeof migrated.fields.authorization.hash, 'string', legacy);
+    assert.equal(migrated.fields.authorization.at, now, legacy);
+    assert.equal(migrated.fields.device_id.at, now, legacy);
+
+    // 迁移后同值请求应正常去重。
+    now += 1000;
+    assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }), () => now)));
+    assert.equal(server.syncs().length, 1, legacy);
+  }
 });

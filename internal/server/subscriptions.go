@@ -61,7 +61,7 @@ func (in endpointInput) model() (store.Endpoint, error) {
 	if err != nil {
 		return store.Endpoint{}, err
 	}
-	return store.Endpoint{Name: name, BaseURL: base, Note: truncate(strings.TrimSpace(in.Note), 255)}, nil
+	return store.Endpoint{Name: name, BaseURL: base, Note: store.TruncateUTF8(strings.TrimSpace(in.Note), 255)}, nil
 }
 
 type endpointView struct {

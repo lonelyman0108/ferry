@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/lonelyman0108/ferry/internal/events"
 	"github.com/lonelyman0108/ferry/internal/probe"
@@ -25,6 +26,9 @@ import (
 
 // DefaultIdentity 是来源没有身份字段、或这批回传里没有身份字段时用的身份键。
 const DefaultIdentity = "default"
+
+// batchStuckAfter 之后还处于处理中的批次视为进程中途退出，退回待处理状态由后台重新认领。
+const batchStuckAfter = 10 * time.Minute
 
 // 回传结果，手机端据此决定通知内容。
 const (
@@ -144,6 +148,27 @@ func (s *Service) Sync(ctx context.Context, sub store.Subscription, in SyncInput
 		docFields[f.Key] = f
 	}
 	now := s.Now()
+	keys := make([]string, 0, len(in.Fields))
+	for k := range in.Fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	checks := make(map[string]validate.Result, len(in.Fields))
+	hashes := make(map[string]string, len(in.Fields))
+	for _, key := range keys {
+		f := fields[key]
+		hashes[key] = s.mac(f.ID, in.Fields[key])
+		checks[key] = validate.Check(docFields[key], in.Fields[key], now)
+	}
+	incomingHint := ""
+	if src.IdentityField != "" {
+		if val, ok := in.Fields[src.IdentityField]; ok && checks[src.IdentityField].Err == nil {
+			incomingHint = store.TruncateUTF8(val, 255)
+		}
+	}
+	hasProbeIdentity := doc.Probe != nil && strings.TrimSpace(doc.Probe.Identity) != ""
+
 	res := SyncResult{Rejected: map[string]string{}}
 	var created int
 	var batchID uint
@@ -151,23 +176,18 @@ func (s *Service) Sync(ctx context.Context, sub store.Subscription, in SyncInput
 	var rejectedEvents []events.Event
 
 	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var batch store.Batch
-		err := tx.Where("source_id = ? AND subscription_id = ? AND status = ? AND closes_at > ?", src.ID, sub.ID, store.BatchCollecting, now).
-			Order("id DESC").First(&batch).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			batch = store.Batch{SourceID: src.ID, SubscriptionID: sub.ID, Status: store.BatchCollecting, ClosesAt: now.Add(time.Duration(src.MergeWindowSec) * time.Second), CreatedAt: now}
-			if err := tx.Create(&batch).Error; err != nil {
-				return err
-			}
-		} else if err != nil {
+		batch, err := findOrCreateBatch(tx, src, sub.ID, incomingHint, now)
+		if err != nil {
 			return err
 		}
 		batchID = batch.ID
 
-		for key, value := range in.Fields {
+		var validKeys []string
+		for _, key := range keys {
 			f := fields[key]
-			hash := s.mac(f.ID, value)
-			check := validate.Check(docFields[key], value, now)
+			value := in.Fields[key]
+			hash := hashes[key]
+			check := checks[key]
 			if check.Err != nil {
 				res.Rejected[key] = check.Err.Error()
 				// 同一个不合法的值一小时内只记一次，免得重复回传刷出一堆驳回记录。
@@ -182,7 +202,7 @@ func (s *Service) Sync(ctx context.Context, sub store.Subscription, in SyncInput
 				if err != nil {
 					return err
 				}
-				v.Reason = truncate(check.Err.Error(), 255)
+				v.Reason = store.TruncateUTF8(check.Err.Error(), 255)
 				if err := tx.Create(&v).Error; err != nil {
 					return err
 				}
@@ -192,20 +212,110 @@ func (s *Service) Sync(ctx context.Context, sub store.Subscription, in SyncInput
 				})
 				continue
 			}
+			validKeys = append(validKeys, key)
+		}
 
-			// 和当前值或本批次里已有的值相同，只记一次“又见到了”。
-			var same store.Version
-			err := tx.Where("field_id = ? AND value_hash = ? AND status <> ?", f.ID, hash, store.VersionRejected).Order("id DESC").First(&same).Error
-			if err == nil && (same.Current || same.BatchID == batch.ID || same.Status == store.VersionPendingReview) {
-				if err := tx.Model(&same).Updates(map[string]any{"seen_count": same.SeenCount + 1, "last_seen_at": now}).Error; err != nil {
-					return err
-				}
-				continue
+		deduped := map[string]bool{}
+		switch {
+		case len(validKeys) == 0:
+		case batch.HintIdentityKey != "" || (src.IdentityField == "" && !hasProbeIdentity):
+			// 目标身份已确定（来自身份字段提示，或单身份来源）：严格限定在该身份与当前批次内去重。
+			targetKey := batch.HintIdentityKey
+			if targetKey == "" {
+				targetKey = DefaultIdentity
 			}
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			var targetIdentID uint
+			var ident store.Identity
+			err := tx.Where(map[string]any{"source_id": src.ID, "key": targetKey}).First(&ident).Error
+			if err == nil {
+				targetIdentID = ident.ID
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			v, err := s.newVersion(f, batch.ID, src.ID, value, hash, store.VersionPending, check, now)
+			for _, key := range validKeys {
+				f := fields[key]
+				same, ok, err := findBatchDuplicate(tx, batch.ID, f.ID, hashes[key])
+				if err != nil {
+					return err
+				}
+				if !ok && targetIdentID != 0 {
+					same, ok, err = findIdentityDuplicate(tx, targetIdentID, f.ID, hashes[key])
+					if err != nil {
+						return err
+					}
+				}
+				if ok {
+					if err := bumpSeen(tx, same, now); err != nil {
+						return err
+					}
+					deduped[key] = true
+				}
+			}
+		case src.IdentityField != "":
+			// 配置了身份字段但本次与当前批次均尚未携带：优先按订阅上次身份去重；
+			// 同一来源存在多个身份且处于合并窗口时，若该值尚未覆盖全部身份，则保留以便与其他账号的身份字段合并。
+			lastIdentID, err := lastSubscriptionIdentityID(tx, src.ID, sub.ID, batch.ID)
+			if err != nil {
+				return err
+			}
+			var identCount int64
+			if err := tx.Model(&store.Identity{}).Where("source_id = ?", src.ID).Count(&identCount).Error; err != nil {
+				return err
+			}
+			for _, key := range validKeys {
+				f := fields[key]
+				same, ok, err := findBatchDuplicate(tx, batch.ID, f.ID, hashes[key])
+				if err != nil {
+					return err
+				}
+				if ok {
+					if err := bumpSeen(tx, same, now); err != nil {
+						return err
+					}
+					deduped[key] = true
+					continue
+				}
+				if lastIdentID == 0 {
+					continue
+				}
+				same, ok, err = findIdentityDuplicate(tx, lastIdentID, f.ID, hashes[key])
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+				if identCount > 1 && src.MergeWindowSec > 0 {
+					var haveCount int64
+					if err := tx.Model(&store.Version{}).
+						Where("source_id = ? AND field_id = ? AND value_hash = ? AND identity_id IS NOT NULL AND (current = ? OR status = ?)",
+							src.ID, f.ID, hashes[key], true, store.VersionPendingReview).
+						Distinct("identity_id").Count(&haveCount).Error; err != nil {
+						return err
+					}
+					if haveCount < identCount {
+						continue
+					}
+				}
+				if err := bumpSeen(tx, same, now); err != nil {
+					return err
+				}
+				deduped[key] = true
+			}
+		default:
+			// 依赖主动探测确定身份：仅当本批没有待处理新值且本次全部合法字段命中同一身份时才整体去重。
+			deduped, err = dedupProbeBatch(tx, src.ID, sub.ID, batch, fields, validKeys, hashes, src.MergeWindowSec, now)
+			if err != nil {
+				return err
+			}
+		}
+
+		for _, key := range validKeys {
+			if deduped[key] {
+				continue
+			}
+			f := fields[key]
+			v, err := s.newVersion(f, batch.ID, src.ID, in.Fields[key], hashes[key], store.VersionPending, checks[key], now)
 			if err != nil {
 				return err
 			}
@@ -351,17 +461,207 @@ func humanDuration(sec int) string {
 	return fmt.Sprintf("约 %d 分钟", (sec+59)/60)
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+func lockForUpdate(tx *gorm.DB) *gorm.DB {
+	if name := tx.Dialector.Name(); name == "postgres" || name == "mysql" {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
-	return s[:n]
+	return tx
+}
+
+func findOrCreateBatch(tx *gorm.DB, src store.Source, subID uint, incomingHint string, now time.Time) (store.Batch, error) {
+	openBatch := func() *gorm.DB {
+		return lockForUpdate(tx).Where("source_id = ? AND subscription_id = ? AND status = ? AND closes_at > ?", src.ID, subID, store.BatchCollecting, now)
+	}
+	var batch store.Batch
+	if incomingHint != "" {
+		// 先复用同身份提示的收集批次，再复用尚未带身份提示的收集批次；不同身份的批次绝不混并。
+		err := openBatch().Where("hint_identity_key = ?", incomingHint).Order("id DESC").First(&batch).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			err = openBatch().Where("hint_identity_key = ? OR hint_identity_key IS NULL", "").Order("id DESC").First(&batch).Error
+			if err == nil {
+				batch.HintIdentityKey = incomingHint
+				if err := tx.Model(&batch).Update("hint_identity_key", incomingHint).Error; err != nil {
+					return batch, err
+				}
+				return batch, nil
+			}
+		}
+		if err == nil {
+			return batch, nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return batch, err
+		}
+		batch = store.Batch{
+			SourceID: src.ID, SubscriptionID: subID, HintIdentityKey: incomingHint,
+			Status: store.BatchCollecting, ClosesAt: now.Add(time.Duration(src.MergeWindowSec) * time.Second), CreatedAt: now,
+		}
+		return batch, tx.Create(&batch).Error
+	}
+
+	err := openBatch().Order("id DESC").First(&batch).Error
+	if err == nil {
+		return batch, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return batch, err
+	}
+	batch = store.Batch{
+		SourceID: src.ID, SubscriptionID: subID,
+		Status: store.BatchCollecting, ClosesAt: now.Add(time.Duration(src.MergeWindowSec) * time.Second), CreatedAt: now,
+	}
+	return batch, tx.Create(&batch).Error
+}
+
+func findBatchDuplicate(tx *gorm.DB, batchID, fieldID uint, hash string) (store.Version, bool, error) {
+	var same store.Version
+	err := tx.Where("batch_id = ? AND field_id = ? AND value_hash = ? AND status <> ?", batchID, fieldID, hash, store.VersionRejected).
+		Order("id DESC").First(&same).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return same, false, nil
+	}
+	return same, err == nil, err
+}
+
+func findIdentityDuplicate(tx *gorm.DB, identityID, fieldID uint, hash string) (store.Version, bool, error) {
+	var same store.Version
+	err := tx.Where("identity_id = ? AND field_id = ? AND value_hash = ? AND (current = ? OR status = ?)",
+		identityID, fieldID, hash, true, store.VersionPendingReview).
+		Order("id DESC").First(&same).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return same, false, nil
+	}
+	return same, err == nil, err
+}
+
+func bumpSeen(tx *gorm.DB, v store.Version, now time.Time) error {
+	return tx.Model(&v).Updates(map[string]any{"seen_count": v.SeenCount + 1, "last_seen_at": now}).Error
+}
+
+func lastSubscriptionIdentityID(tx *gorm.DB, sourceID, subID, excludeBatchID uint) (uint, error) {
+	var prev store.Batch
+	err := tx.Where("source_id = ? AND subscription_id = ? AND status = ? AND identity_id IS NOT NULL AND id <> ?",
+		sourceID, subID, store.BatchDone, excludeBatchID).
+		Order("id DESC").First(&prev).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return *prev.IdentityID, nil
+}
+
+func dedupProbeBatch(tx *gorm.DB, srcID, subID uint, batch store.Batch, fields map[string]store.Field, validKeys []string, hashes map[string]string, mergeWindowSec int, now time.Time) (map[string]bool, error) {
+	deduped := map[string]bool{}
+	var remaining []string
+	for _, key := range validKeys {
+		f := fields[key]
+		same, ok, err := findBatchDuplicate(tx, batch.ID, f.ID, hashes[key])
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if err := bumpSeen(tx, same, now); err != nil {
+				return nil, err
+			}
+			deduped[key] = true
+			continue
+		}
+		remaining = append(remaining, key)
+	}
+	if len(remaining) == 0 {
+		return deduped, nil
+	}
+	var waitingInBatch int64
+	if err := tx.Model(&store.Version{}).Where("batch_id = ? AND status = ?", batch.ID, store.VersionPending).Count(&waitingInBatch).Error; err != nil {
+		return nil, err
+	}
+	if waitingInBatch > 0 {
+		return deduped, nil
+	}
+
+	matches := make([]map[uint]store.Version, len(remaining))
+	for i, key := range remaining {
+		var vs []store.Version
+		if err := tx.Where("source_id = ? AND field_id = ? AND value_hash = ? AND identity_id IS NOT NULL AND (current = ? OR status = ?)",
+			srcID, fields[key].ID, hashes[key], true, store.VersionPendingReview).Order("id DESC").Find(&vs).Error; err != nil {
+			return nil, err
+		}
+		byIdent := map[uint]store.Version{}
+		for _, v := range vs {
+			if _, exists := byIdent[*v.IdentityID]; !exists {
+				byIdent[*v.IdentityID] = v
+			}
+		}
+		if len(byIdent) == 0 {
+			return deduped, nil
+		}
+		matches[i] = byIdent
+	}
+
+	var common []uint
+	for identID := range matches[0] {
+		all := true
+		for i := 1; i < len(matches); i++ {
+			if _, ok := matches[i][identID]; !ok {
+				all = false
+				break
+			}
+		}
+		if all {
+			common = append(common, identID)
+		}
+	}
+	if len(common) == 0 {
+		return deduped, nil
+	}
+	sort.Slice(common, func(i, j int) bool { return common[i] > common[j] })
+
+	lastIdentID, err := lastSubscriptionIdentityID(tx, srcID, subID, batch.ID)
+	if err != nil {
+		return nil, err
+	}
+	var identCount int64
+	if err := tx.Model(&store.Identity{}).Where("source_id = ?", srcID).Count(&identCount).Error; err != nil {
+		return nil, err
+	}
+	if len(remaining) == 1 && identCount > 1 && mergeWindowSec > 0 && int64(len(common)) < identCount {
+		return deduped, nil
+	}
+	var chosen uint
+	for _, id := range common {
+		if id == lastIdentID {
+			chosen = id
+			break
+		}
+	}
+	if chosen == 0 && (len(remaining) > 1 || identCount <= 1 || int64(len(common)) == identCount) {
+		chosen = common[0]
+	}
+	if chosen == 0 {
+		return deduped, nil
+	}
+	for i, key := range remaining {
+		if err := bumpSeen(tx, matches[i][chosen], now); err != nil {
+			return nil, err
+		}
+		deduped[key] = true
+	}
+	return deduped, nil
 }
 
 // ProcessDue 处理所有到期的批次，返回处理的个数。
 func (s *Service) ProcessDue(ctx context.Context) (int, error) {
+	db := s.DB.WithContext(ctx)
+	now := s.Now()
+	if err := db.Model(&store.Batch{}).
+		Where("status = ? AND (processed_at IS NULL OR processed_at < ?)", store.BatchProcessing, now.Add(-batchStuckAfter)).
+		Updates(map[string]any{"status": store.BatchCollecting, "processed_at": nil, "closes_at": now}).Error; err != nil {
+		return 0, err
+	}
 	var ids []uint
-	if err := s.DB.WithContext(ctx).Model(&store.Batch{}).Where("status = ? AND closes_at <= ?", store.BatchCollecting, s.Now()).Order("id").Pluck("id", &ids).Error; err != nil {
+	if err := db.Model(&store.Batch{}).Where("status = ? AND closes_at <= ?", store.BatchCollecting, now).Order("id").Pluck("id", &ids).Error; err != nil {
 		return 0, err
 	}
 	n := 0
@@ -395,17 +695,35 @@ func (s *Service) Run(ctx context.Context, interval time.Duration) {
 
 // processBatch 关闭一个批次：定身份，按需主动探测，再让待处理的版本生效、进入审核或被驳回。
 //
-// 分三步：先只读地准备（读批次、定身份、合并出完整的值）；再在事务外探测（网络请求不放进事务）；
-// 最后在事务里用带条件的 UPDATE 认领批次并写结果。后台定时处理和合并窗口为 0 时的即时处理
-// 可能同时准备同一批次，只有认领成功的一方写入；探测接口应当是只读的，多探测一次没有副作用。
+// 分三步：先通过带条件的 UPDATE 原子认领批次（collecting -> processing），阻断新回传继续并入；
+// 再读取版本、定身份并在事务外执行主动探测；最后在事务里把批次改为 done 并写入结果。
+// 若中途失败，defer 会把仍处于 processing 的批次退回 collecting，防止永久卡住。
 func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) {
 	db := s.DB.WithContext(ctx)
+	claimAt := s.Now()
+	claim := db.Model(&store.Batch{}).Where("id = ? AND status = ?", batchID, store.BatchCollecting).
+		Updates(map[string]any{"status": store.BatchProcessing, "processed_at": claimAt})
+	if claim.Error != nil {
+		return false, claim.Error
+	}
+	if claim.RowsAffected == 0 {
+		return false, nil
+	}
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		revertCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.DB.WithContext(revertCtx).Model(&store.Batch{}).
+			Where("id = ? AND status = ?", batchID, store.BatchProcessing).
+			Updates(map[string]any{"status": store.BatchCollecting, "processed_at": nil, "closes_at": s.Now()}).Error
+	}()
+
 	var batch store.Batch
 	if err := db.First(&batch, batchID).Error; err != nil {
 		return false, err
-	}
-	if batch.Status != store.BatchCollecting {
-		return false, nil
 	}
 	var src store.Source
 	if err := db.Preload("Fields").First(&src, batch.SourceID).Error; err != nil {
@@ -424,7 +742,7 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 	if err := db.Where("batch_id = ?", batch.ID).Order("id").Find(&versions).Error; err != nil {
 		return false, err
 	}
-	identityKey, err := s.identityKey(db, src, batch, versions, identityFieldID)
+	identityKey, err := s.identityKey(db, src, doc, batch, versions, identityFieldID)
 	if err != nil {
 		return false, err
 	}
@@ -444,11 +762,11 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 		switch {
 		case r.Err != nil:
 			// 网络抖动不该丢掉可能有效的值，转人工审核。
-			verdict.review, verdict.reason = true, truncate("有效性检测失败："+r.Err.Error(), 255)
+			verdict.review, verdict.reason = true, store.TruncateUTF8("有效性检测失败："+r.Err.Error(), 255)
 		case !r.OK:
-			verdict.reject, verdict.reason = true, truncate(r.Detail, 255)
+			verdict.reject, verdict.reason = true, store.TruncateUTF8(r.Detail, 255)
 		case r.Identity != "":
-			identityKey = truncate(r.Identity, 255)
+			identityKey = store.TruncateUTF8(r.Identity, 255)
 		}
 	}
 
@@ -456,13 +774,14 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 	var evs []events.Event
 	claimed := false
 	err = db.Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&store.Batch{}).Where("id = ? AND status = ?", batch.ID, store.BatchCollecting).
+		res := tx.Model(&store.Batch{}).Where("id = ? AND status = ?", batch.ID, store.BatchProcessing).
 			Updates(map[string]any{"status": store.BatchDone, "processed_at": now})
 		if res.Error != nil || res.RowsAffected == 0 {
 			return res.Error
 		}
 		claimed = true
 		var ident store.Identity
+		identCreated := false
 		err := tx.Where(map[string]any{"source_id": src.ID, "key": identityKey}).First(&ident).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 这批的值在回传时就全被驳回了：不为它新建身份，否则会多出一个没有任何有效值的空身份。
@@ -474,6 +793,7 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 			if err := tx.Create(&ident).Error; err != nil {
 				return err
 			}
+			identCreated = true
 			evs = append(evs, events.Event{Type: events.IdentityNew, At: now, SourceID: src.ID, SourceKey: src.Key, SourceName: src.Name, IdentityID: ident.ID, IdentityKey: ident.Key})
 		} else if err != nil {
 			return err
@@ -494,6 +814,24 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 				continue
 			}
 			key := fieldKey[v.FieldID]
+			if !verdict.reject && !identCreated {
+				var same store.Version
+				err := tx.Where("identity_id = ? AND field_id = ? AND value_hash = ? AND id <> ? AND (current = ? OR status = ?)",
+					ident.ID, v.FieldID, v.ValueHash, v.ID, true, store.VersionPendingReview).
+					Order("id DESC").First(&same).Error
+				if err == nil {
+					if err := bumpSeen(tx, same, now); err != nil {
+						return err
+					}
+					if err := tx.Delete(&store.Version{}, v.ID).Error; err != nil {
+						return err
+					}
+					continue
+				}
+				if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+			}
 			switch {
 			case verdict.reject:
 				if err := tx.Model(&store.Version{}).Where("id = ?", v.ID).Updates(map[string]any{"status": store.VersionRejected, "reason": verdict.reason}).Error; err != nil {
@@ -529,6 +867,7 @@ func (s *Service) processBatch(ctx context.Context, batchID uint) (bool, error) 
 	if err != nil {
 		return false, err
 	}
+	completed = true
 	for _, e := range evs {
 		s.Bus.Publish(e)
 	}
@@ -583,18 +922,25 @@ func activate(tx *gorm.DB, versionID, identityID, fieldID uint, now time.Time) e
 }
 
 // identityKey 决定这批回传属于哪个身份：
-// 来源有身份字段且这批里有它的值时用这个值；没有时沿用同一订阅上一次的身份；都没有时用 default。
-func (s *Service) identityKey(tx *gorm.DB, src store.Source, batch store.Batch, versions []store.Version, identityFieldID uint) (string, error) {
-	if src.IdentityField == "" {
+// 来源有身份字段时，先看本批次里的身份字段值，再看批次上记录的身份提示；
+// 都没有时（或来源依赖探测定身份时）先沿用同一订阅上一次的身份，都没有时用 default。
+func (s *Service) identityKey(tx *gorm.DB, src store.Source, doc source.Doc, batch store.Batch, versions []store.Version, identityFieldID uint) (string, error) {
+	hasProbeIdentity := doc.Probe != nil && strings.TrimSpace(doc.Probe.Identity) != ""
+	if src.IdentityField == "" && !hasProbeIdentity {
 		return DefaultIdentity, nil
 	}
-	for _, v := range versions {
-		if v.FieldID == identityFieldID && v.Status != store.VersionRejected {
-			val, err := s.Reveal(v)
-			if err != nil {
-				return "", err
+	if src.IdentityField != "" {
+		for _, v := range versions {
+			if v.FieldID == identityFieldID && v.Status != store.VersionRejected {
+				val, err := s.Reveal(v)
+				if err != nil {
+					return "", err
+				}
+				return store.TruncateUTF8(val, 255), nil
 			}
-			return truncate(val, 255), nil
+		}
+		if batch.HintIdentityKey != "" {
+			return store.TruncateUTF8(batch.HintIdentityKey, 255), nil
 		}
 	}
 	var prev store.Batch

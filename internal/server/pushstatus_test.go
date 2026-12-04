@@ -76,14 +76,16 @@ func TestPushVisibility(t *testing.T) {
 	if v := destOf(); v.Problems != 1 || v.LastPush == nil || v.LastPush.ID != jobID {
 		t.Errorf("目的地 = %+v", v)
 	}
-	for q, want := range map[string]int{"status=retrying": 1, "status=success": 0, "destination=" + itoa(d.ID): 1, "source=ninebot": 1} {
+	for q, want := range map[string]int{"status=retrying": 1, "status=success": 0, "binding=" + itoa(b.ID): 1, "destination=" + itoa(d.ID): 1, "source=ninebot": 1} {
 		var list []pushView
 		if code := h.do("GET", "/api/v1/pushes?"+q, nil, &list); code != 200 || len(list) != want {
 			t.Errorf("推送记录 %s = %d，%d 条，期望 %d 条", q, code, len(list), want)
 		}
 	}
-	if code := h.do("GET", "/api/v1/pushes?status=bogus", nil, nil); code != 400 {
-		t.Errorf("不认识的状态 = %d", code)
+	for _, badQuery := range []string{"status=bogus", "binding=abc", "binding=-1", "binding=0", "destination=abc", "destination=-1", "destination=0"} {
+		if code := h.do("GET", "/api/v1/pushes?"+badQuery, nil, nil); code != 400 {
+			t.Errorf("非法查询参数 %s = %d，期望 400", badQuery, code)
+		}
 	}
 	if code := h.do("GET", "/api/v1/pushes?source=nope", nil, nil); code != 404 {
 		t.Errorf("不存在的来源 = %d", code)

@@ -182,6 +182,7 @@ const keyCheck = useFormCheck(() => ({
 }))
 
 async function next() {
+  if (busy.value) return
   const check = { token: tokenCheck, admin: adminCheck, endpoint: endpointCheck }[
     current.value.id as 'token' | 'admin' | 'endpoint'
   ]
@@ -249,7 +250,7 @@ async function finish() {
 }
 
 async function done() {
-  if (!keyCheck.ok()) return
+  if (result.value?.master_key && !keyCheck.ok()) return
   toast.success('初始化完成')
   await router.replace('/login')
 }
@@ -534,7 +535,10 @@ function downloadKey() {
             <Button v-if="step > 0" variant="outline" :disabled="busy" @click="step--"
               >上一步</Button
             >
-            <Button v-if="current.id !== 'review'" @click="next">下一步</Button>
+            <Button v-if="current.id !== 'review'" :disabled="busy" @click="next">
+              <LoaderCircleIcon v-if="busy && current.id === 'token'" class="animate-spin" />
+              下一步
+            </Button>
             <Button v-else :disabled="busy" @click="finish">
               <LoaderCircleIcon v-if="busy" class="animate-spin" />
               完成初始化

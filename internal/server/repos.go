@@ -199,8 +199,12 @@ func (s *Server) ensureOfficialRepo(ctx context.Context) error {
 		return nil
 	}
 	var seeded store.Setting
-	if err := db.Where("key = ?", officialSeededKey).First(&seeded).Error; err == nil {
+	err := db.Where(map[string]any{"key": officialSeededKey}).First(&seeded).Error
+	if err == nil {
 		return nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
 	}
 	repoURL := OfficialRepoURL
 	indexURL := OfficialRepoIndexURL
@@ -251,7 +255,7 @@ func (s *Server) refreshRepo(ctx context.Context, repo *store.Repo, force bool) 
 	resp, err := client.Do(req)
 	if err != nil {
 		repo.LastFetchedAt = &now
-		repo.LastError = fmt.Sprintf("拉取仓库索引失败：%v", err)
+		repo.LastError = store.TruncateUTF8(fmt.Sprintf("拉取仓库索引失败：%v", err), 512)
 		_ = s.store().DB.WithContext(ctx).Save(repo).Error
 		return errors.New(repo.LastError)
 	}
@@ -264,7 +268,7 @@ func (s *Server) refreshRepo(ctx context.Context, repo *store.Repo, force bool) 
 	}
 	if resp.StatusCode != http.StatusOK {
 		repo.LastFetchedAt = &now
-		repo.LastError = fmt.Sprintf("拉取仓库索引失败：HTTP %d", resp.StatusCode)
+		repo.LastError = store.TruncateUTF8(fmt.Sprintf("拉取仓库索引失败：HTTP %d", resp.StatusCode), 512)
 		_ = s.store().DB.WithContext(ctx).Save(repo).Error
 		return errors.New(repo.LastError)
 	}
@@ -272,7 +276,7 @@ func (s *Server) refreshRepo(ctx context.Context, repo *store.Repo, force bool) 
 	rawIdx, err := io.ReadAll(io.LimitReader(resp.Body, source.MaxImportBytes+1))
 	if err != nil {
 		repo.LastFetchedAt = &now
-		repo.LastError = fmt.Sprintf("读取仓库索引失败：%v", err)
+		repo.LastError = store.TruncateUTF8(fmt.Sprintf("读取仓库索引失败：%v", err), 512)
 		_ = s.store().DB.WithContext(ctx).Save(repo).Error
 		return errors.New(repo.LastError)
 	}

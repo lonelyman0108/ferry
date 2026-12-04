@@ -154,14 +154,12 @@ func TestCleanupOrphans(t *testing.T) {
 	if err := db.Delete(&store.Source{}, jdSrc.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	// 九号去掉 device_id 字段，这个字段的版本也没有归属了。
+	// 直接删九号的 device_id 字段这一行，不走 source.Update，用来验证兜底清理能清掉孤立字段版本。
 	nb, err := source.Load(ctx, db, nbSrc.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := source.FromModel(nb)
-	d.Fields, d.Outputs = d.Fields[:1], d.Outputs[:1]
-	if _, err := source.Update(ctx, db, nb.ID, d); err != nil {
+	if err := db.Delete(&store.Field{}, nb.Fields[1].ID).Error; err != nil {
 		t.Fatal(err)
 	}
 

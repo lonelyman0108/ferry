@@ -299,6 +299,51 @@ func TestCreateUpdateKeepsIdentity(t *testing.T) {
 		t.Errorf("子记录没有同步：%d outputs, %+v", len(s2.Outputs), s2.Matchers)
 	}
 
+	// 验证更新来源删除字段时，被删字段关联的版本会在同一事务内一并删除，保留字段的版本不受影响。
+	var devFieldID uint
+	sWithBoth, err := Create(ctx, db, func() Doc {
+		doc := ninebot(t)
+		doc.Key = "ninebot_del_field"
+		doc.Normalize()
+		return doc
+	}())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keepFieldID uint
+	for _, f := range sWithBoth.Fields {
+		if f.Key == "device_id" {
+			devFieldID = f.ID
+		} else {
+			keepFieldID = f.ID
+		}
+	}
+	now := time.Now()
+	for _, fid := range []uint{keepFieldID, devFieldID} {
+		if err := db.Create(&store.Version{
+			BatchID: 1, SourceID: sWithBoth.ID, FieldID: fid,
+			Value: "val", ValueHash: "h", Status: store.VersionValid, SeenCount: 1, LastSeenAt: now, CreatedAt: now,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	dropDev := FromModel(sWithBoth)
+	dropDev.Fields = dropDev.Fields[:1]
+	dropDev.Outputs = dropDev.Outputs[:1]
+	dropDev.Normalize()
+	if _, err := Update(ctx, db, sWithBoth.ID, dropDev); err != nil {
+		t.Fatal(err)
+	}
+	var leftRemoved, leftKept int64
+	db.Model(&store.Version{}).Where("field_id = ?", devFieldID).Count(&leftRemoved)
+	db.Model(&store.Version{}).Where("field_id = ?", keepFieldID).Count(&leftKept)
+	if leftRemoved != 0 || leftKept != 1 {
+		t.Errorf("删除字段后版本计数不对：removed=%d kept=%d，期望 0 和 1", leftRemoved, leftKept)
+	}
+	if err := Delete(ctx, db, sWithBoth.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	d.Key = "renamed"
 	if _, err := Update(ctx, db, s.ID, d); !errors.Is(err, ErrKeyChanged) {
 		t.Errorf("改 key err = %v", err)

@@ -39,7 +39,9 @@ async function submit() {
   try {
     await auth.login(form.username, form.password)
     const next =
-      typeof route.query.next === 'string' && route.query.next.startsWith('/')
+      typeof route.query.next === 'string' &&
+      route.query.next.startsWith('/') &&
+      !route.query.next.startsWith('//')
         ? route.query.next
         : '/'
     await router.replace(next)

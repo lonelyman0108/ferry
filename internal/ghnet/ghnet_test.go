@@ -9,6 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
 	"github.com/lonelyman0108/ferry/internal/config"
 	"github.com/lonelyman0108/ferry/internal/secret"
 	"github.com/lonelyman0108/ferry/internal/store"
@@ -86,7 +91,7 @@ func TestSaveLoadConfigSealsProxy(t *testing.T) {
 	}
 
 	var row store.Setting
-	if err := st.DB.Where("`key` = ?", SettingProxyURL).First(&row).Error; err != nil {
+	if err := st.DB.Where(map[string]any{"key": SettingProxyURL}).First(&row).Error; err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(row.Value, "gcm:") || strings.Contains(row.Value, "topsecret") {
@@ -99,6 +104,32 @@ func TestSaveLoadConfigSealsProxy(t *testing.T) {
 	}
 	if got.Mode != ModeProxy || got.MirrorPrefix != "https://ghfast.top" || got.ProxyURL != want.ProxyURL {
 		t.Errorf("LoadConfig = %+v，期望 %+v", got, want)
+	}
+}
+
+func TestSettingKeyQuotingDialects(t *testing.T) {
+	// 验证 clause.IN 对保留字列 key 按各数据库方言正确加引号，PostgreSQL 不出现反引号。
+	inClause := clause.IN{
+		Column: clause.Column{Name: "key"},
+		Values: []any{SettingMode, SettingMirrorPrefix, SettingProxyURL},
+	}
+	for _, tc := range []struct {
+		name     string
+		dialect  gorm.Dialector
+		wantExpr string
+		forbid   string
+	}{
+		{name: "postgres", dialect: postgres.New(postgres.Config{}), wantExpr: `"key" IN`, forbid: "`key`"},
+		{name: "mysql", dialect: mysql.New(mysql.Config{}), wantExpr: "`key` IN", forbid: `"key"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := &gorm.Statement{DB: &gorm.DB{Config: &gorm.Config{Dialector: tc.dialect}}}
+			inClause.Build(stmt)
+			sql := stmt.SQL.String()
+			if !strings.Contains(sql, tc.wantExpr) || strings.Contains(sql, tc.forbid) {
+				t.Errorf("%s SQL = %q，期望包含 %q 且不含 %q", tc.name, sql, tc.wantExpr, tc.forbid)
+			}
+		})
 	}
 }
 

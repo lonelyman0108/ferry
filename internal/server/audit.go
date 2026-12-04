@@ -11,7 +11,7 @@ import (
 // audit 写一条审计记录。写失败只记日志，不影响主流程。
 func (s *Server) audit(r *http.Request, actor, action, target, detail string) {
 	// target 可能来自请求（如登录失败时填的用户名），截到列宽，免得超长时这条记录写不进去。
-	entry := store.AuditLog{Actor: actor, Action: action, Target: truncate(target, 128), Detail: detail, IP: clientIP(r), At: s.now()}
+	entry := store.AuditLog{Actor: actor, Action: action, Target: store.TruncateUTF8(target, 128), Detail: detail, IP: clientIP(r), At: s.now()}
 	if err := s.store().DB.WithContext(r.Context()).Create(&entry).Error; err != nil {
 		slog.Error("写审计日志失败", "action", action, "err", err)
 	}

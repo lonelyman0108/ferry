@@ -157,19 +157,19 @@ func (s *Service) Run(ctx context.Context, jobID uint) (bool, error) {
 			return true, ferr
 		}
 		s.Bus.Publish(events.Event{Type: events.PushFailed, At: s.Now(), SourceID: b.SourceID, SourceKey: p.SourceKey, SourceName: p.SourceName,
-			IdentityKey: p.IdentityKey, Fields: names, Detail: truncate(d.Name+"："+err.Error(), 255)})
+			IdentityKey: p.IdentityKey, Fields: names, Detail: store.TruncateUTF8(d.Name+"："+err.Error(), 255)})
 		return true, nil
 	}
 	wait := RetryBase << (job.Attempts - 1)
 	return true, db.Model(&store.PushJob{}).Where("id = ?", job.ID).Updates(map[string]any{
-		"status": store.PushQueued, "attempts": job.Attempts, "next_attempt_at": s.Now().Add(wait), "last_error": truncate(err.Error(), 512),
+		"status": store.PushQueued, "attempts": job.Attempts, "next_attempt_at": s.Now().Add(wait), "last_error": store.TruncateUTF8(err.Error(), 512),
 	}).Error
 }
 
 func (s *Service) finish(db *gorm.DB, job store.PushJob, status, lastErr, detail string) error {
 	now := s.Now()
 	return db.Model(&store.PushJob{}).Where("id = ?", job.ID).Updates(map[string]any{
-		"status": status, "attempts": job.Attempts, "last_error": truncate(lastErr, 512), "detail": truncate(detail, 512), "finished_at": now,
+		"status": status, "attempts": job.Attempts, "last_error": store.TruncateUTF8(lastErr, 512), "detail": store.TruncateUTF8(detail, 512), "finished_at": now,
 	}).Error
 }
 
@@ -274,11 +274,4 @@ func (s *Service) currentValues(db *gorm.DB, identityID uint, fieldKey map[uint]
 		values[fieldKey[v.FieldID]] = val
 	}
 	return values, nil
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
 }

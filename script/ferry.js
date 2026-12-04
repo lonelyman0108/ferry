@@ -396,10 +396,6 @@ function fnv1a(s) {
   return ('0000000' + h.toString(16)).slice(-8);
 }
 
-function fieldsHash(fields) {
-  return fnv1a(JSON.stringify(Object.keys(fields).sort().map(function (k) { return [k, fields[k]]; })));
-}
-
 // ---------- 传输加密 ----------
 
 // nacl 是 tweetnacl-js 1.0.3（公有领域，https://github.com/dchest/tweetnacl-js）nacl.js 第 10、32–71、77–264、469–636 行的原样摘录：
@@ -1216,23 +1212,61 @@ function sendAll(env, channel, hits, finish) {
   });
 }
 
+// readLastFields 从本地记录取出各字段上次成功回传的 { hash, at } 映射。
+// 旧格式（来源级 { hash, at }）或损坏数据时返回空映射，不抛错。
+function readLastFields(last) {
+  var out = Object.create(null);
+  if (!last || typeof last !== 'object' || Array.isArray(last)) return out;
+  var src = last.fields;
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return out;
+  for (var k in src) {
+    if (!Object.prototype.hasOwnProperty.call(src, k)) continue;
+    var entry = src[k];
+    if (entry && typeof entry === 'object' && typeof entry.hash === 'string' && typeof entry.at === 'number' && isFinite(entry.at)) {
+      out[k] = { hash: entry.hash, at: entry.at };
+    }
+  }
+  return out;
+}
+
 function sendOne(env, channel, hit, cb) {
   var src = hit.source;
   var lastKey = LAST_KEY_PREFIX + src.key;
   var last = readJSON(env, lastKey);
-  var hash = fieldsHash(hit.fields);
+  var prevFields = readLastFields(last);
+  var fieldKeys = Object.keys(hit.fields);
+  var hashes = Object.create(null);
   var now = Date.now();
-  if (last && last.hash === hash) return cb();
-  if (last && src.min_interval && now - last.at < src.min_interval * 1000) return cb();
+  var minIntervalMs = src.min_interval > 0 ? src.min_interval * 1000 : 0;
+  var shouldSend = false;
+
+  // 按字段分别做去重与间隔限流：新字段不被其他字段的间隔拦住，多个匹配规则交替命中时也不重复回传。
+  for (var i = 0; i < fieldKeys.length; i++) {
+    var k = fieldKeys[i];
+    var h = fnv1a(String(hit.fields[k]));
+    hashes[k] = h;
+    var prev = Object.prototype.hasOwnProperty.call(prevFields, k) ? prevFields[k] : null;
+    if (!prev || (prev.hash !== h && (!minIntervalMs || now - prev.at >= minIntervalMs))) {
+      shouldSend = true;
+    }
+  }
+  if (!shouldSend) return cb();
 
   var body = { source: src.key, matcher: hit.matcher, fields: hit.fields, seen_at: Math.floor(now / 1000) };
   var title = 'Ferry · ' + (src.name || src.key);
-  var keys = Object.keys(hit.fields).join('、');
+  var keys = fieldKeys.join('、');
   channel.call('sync', body, '', function (err, res) {
     var result = null;
     if (!err && res.status >= 200 && res.status < 300) {
       result = res.body || { result: 'accepted' };
-      env.write(JSON.stringify({ hash: hash, at: now }), lastKey);
+      var saved = readLastFields(readJSON(env, lastKey));
+      for (var j = 0; j < fieldKeys.length; j++) {
+        var fk = fieldKeys[j];
+        if (!Object.prototype.hasOwnProperty.call(saved, fk) || saved[fk].hash !== hashes[fk]) {
+          saved[fk] = { hash: hashes[fk], at: now };
+        }
+      }
+      env.write(JSON.stringify({ fields: saved }), lastKey);
     }
     var mode = src.notify || 'always';
     // 通知只写字段名，不写值。通道已经单独提示过的错误（密钥不对、时间不准等）不再重复通知。
