@@ -70,6 +70,10 @@ func TestNotifications(t *testing.T) {
 	}
 
 	phone := &harness{t: t, srv: h.srv, ts: h.ts, client: http.DefaultClient}
+	// 先模拟客户端拉取一次规则（建立连接状态），后续 MITM 变更才应发送更新通知。
+	if code := phone.do("GET", "/api/v1/rules", nil, nil, subscriptionHeader, token); code != 200 {
+		t.Fatalf("拉规则 = %d", code)
+	}
 	phone.do("POST", "/api/v1/sync", map[string]any{"source": "ninebot", "fields": map[string]string{"device_id": "DEV-SECRET-001"}}, nil, subscriptionHeader, token)
 	m := wait("value.updated")
 	if !strings.Contains(m.Body, "九号出行") || !strings.Contains(m.Body, "device_id") || strings.Contains(m.Body, "DEV-SECRET-001") {

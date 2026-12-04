@@ -220,6 +220,7 @@ func formatJSONDecodeError(err error) error {
 func HashDoc(d Doc) string {
 	d.Normalize()
 	d.Enabled = nil
+	d.Debug = false
 	if len(d.Outputs) == 0 {
 		d.Outputs = nil
 	}

@@ -407,12 +407,39 @@ func TestProbe(t *testing.T) {
 	d.MergeWindow = &zero
 
 	e := newEnv(t, d)
-	e.sync("svc", map[string]string{"token": "good-token-1234567890"})
+	wake := e.svc.Wake()
+
+	// 配置了有效性检测时，Sync 必须立即返回并触发唤醒通道，不阻塞在外部探测请求上。
+	r := e.sync("svc", map[string]string{"token": "good-token-1234567890"})
+	if r.Result != ResultAccepted || r.Message != "已接收 1 个字段，正在检测有效性" {
+		t.Fatalf("带探测的回传回复 = %+v", r)
+	}
+	select {
+	case <-wake:
+	default:
+		t.Error("带探测的就绪批次应触发 Wake 信号")
+	}
+	if n := e.process(); n != 1 {
+		t.Fatalf("ProcessDue 处理数 = %d，期望 1", n)
+	}
 	if cur := e.current("u-42"); cur["token"] != "good-token-1234567890" {
 		t.Errorf("探测通过时应生效，并用探测结果里的身份：%v", cur)
 	}
+	var ident store.Identity
+	e.svc.DB.Where(map[string]any{"key": "u-42"}).First(&ident)
+	if ident.ProbeStatus != store.ProbeStatusValid || ident.ProbeCheckedAt == nil {
+		t.Errorf("探测通过生效后应记录身份探测状态：%+v", ident)
+	}
 
-	e.sync("svc", map[string]string{"token": "bad-token-1234567890"})
+	r = e.sync("svc", map[string]string{"token": "bad-token-1234567890"})
+	if r.Result != ResultAccepted || r.Message != "已接收 1 个字段，正在检测有效性" {
+		t.Fatalf("待探测回传回复 = %+v", r)
+	}
+	select {
+	case <-wake:
+	default:
+	}
+	e.process()
 	var bad store.Version
 	e.svc.DB.Where("status = ?", store.VersionRejected).First(&bad)
 	if bad.ID == 0 || !strings.Contains(bad.Reason, "检测未通过") {
@@ -425,7 +452,16 @@ func TestProbe(t *testing.T) {
 		t.Errorf("应发出驳回事件：%+v", last)
 	}
 
-	e.sync("svc", map[string]string{"token": "slow-token-1234567890"})
+	// 慢探测（1.5s 超时）场景：Sync 必须在毫秒级返回，不阻塞在外部 HTTP 请求上。
+	start := time.Now()
+	r = e.sync("svc", map[string]string{"token": "slow-token-1234567890"})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("带慢探测的 Sync 不应同步阻塞，耗时 %v", elapsed)
+	}
+	if r.Result != ResultAccepted || r.Message != "已接收 1 个字段，正在检测有效性" {
+		t.Fatalf("慢探测 Sync 回复 = %+v", r)
+	}
+	e.process()
 	var slow store.Version
 	e.svc.DB.Where("status = ?", store.VersionPendingReview).First(&slow)
 	if slow.ID == 0 || !strings.Contains(slow.Reason, "检测失败") {
@@ -604,12 +640,15 @@ func TestSharedFieldAcrossAccounts(t *testing.T) {
 	}
 	eProbe := newEnv(t, probeDoc)
 	eProbe.sync("probeshared", map[string]string{"token": "tokAliceProbe", "device_id": sharedDev})
+	eProbe.process()
 	eProbe.sync("probeshared", map[string]string{"token": "tokBobProbe", "device_id": sharedDev})
+	eProbe.process()
 	if cur := eProbe.current("bob"); cur["token"] != "tokBobProbe" || cur["device_id"] != sharedDev {
 		t.Errorf("探测来源中 Bob 缺少共享字段：%v", cur)
 	}
 	// Alice 刷新 token 且 device_id 不变：Alice 更新 token，且不会为 device_id 制造重复版本。
 	eProbe.sync("probeshared", map[string]string{"token": "tokAliceProbeNew", "device_id": sharedDev})
+	eProbe.process()
 	if cur := eProbe.current("alice"); cur["token"] != "tokAliceProbeNew" || cur["device_id"] != sharedDev {
 		t.Errorf("探测来源中 Alice 刷新后当前值错误：%v", cur)
 	}

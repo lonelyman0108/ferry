@@ -47,6 +47,25 @@ func ValidClient(c string) bool {
 // FileName 是订阅文件名；客户端会按扩展名识别格式，所以订阅地址以它结尾。
 func FileName(client string) string { return fileNames[client] }
 
+var nameSanitizer = strings.NewReplacer(",", " ", "\"", " ", "\r", " ", "\n", " ")
+
+// NormalizeName 校验订阅名称：去除首尾空白，禁止为空、超过 64 字节或包含逗号、双引号与换行符。
+func NormalizeName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" || len(name) > 64 {
+		return "", errors.New("名称不能为空，且不超过 64 个字节")
+	}
+	if strings.ContainsAny(name, ",\"\r\n") {
+		return "", errors.New("名称不能包含逗号、双引号或换行符")
+	}
+	return name, nil
+}
+
+// SanitizeName 清理订阅名称中可能破坏模块头部或安装链接格式的字符（逗号、双引号与换行符）。
+func SanitizeName(raw string) string {
+	return strings.Join(strings.Fields(nameSanitizer.Replace(raw)), " ")
+}
+
 // NormalizeBaseURL 校验访问地址并去掉末尾的斜杠。允许带路径（放在反向代理的子路径下时）。
 func NormalizeBaseURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -91,6 +110,10 @@ func NormalizeScriptURL(raw string) (string, error) {
 // InstallURL 是客户端的一键安装链接，在手机上点开后由客户端确认安装或更新。
 func InstallURL(client, name, subURL string) (string, error) {
 	q := url.QueryEscape
+	safeName := SanitizeName(name)
+	if safeName == "" {
+		safeName = "Ferry"
+	}
 	switch client {
 	case Surge:
 		return "surge:///install-module?url=" + q(subURL), nil
@@ -100,7 +123,7 @@ func InstallURL(client, name, subURL string) (string, error) {
 		return "loon://import?plugin=" + q(subURL), nil
 	case QX:
 		res, err := json.Marshal(map[string][]string{
-			"rewrite_remote": {subURL + ", tag=" + name + ", update-interval=86400, opt-parser=false, enabled=true"},
+			"rewrite_remote": {subURL + ", tag=" + safeName + ", update-interval=86400, opt-parser=false, enabled=true"},
 		})
 		if err != nil {
 			return "", err
@@ -109,7 +132,7 @@ func InstallURL(client, name, subURL string) (string, error) {
 	case Stash:
 		return "stash://install-override?url=" + q(subURL), nil
 	case Egern:
-		return "egern:/modules/new?name=" + q(name) + "&url=" + q(subURL), nil
+		return "egern:/modules/new?name=" + q(safeName) + "&url=" + q(subURL), nil
 	}
 	return "", fmt.Errorf("不支持的客户端 %q", client)
 }

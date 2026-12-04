@@ -3,6 +3,8 @@ package dest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,10 +33,11 @@ func validateQinglong(c Config) error {
 	return nil
 }
 
-// 青龙的 token 有效期约 30 天，按“地址 + client_id”缓存，提前一天换新。
+// 青龙的 token 有效期约 30 天，按“地址 + client_id + secret 摘要前缀”缓存，提前一天换新。
 var (
-	tokenMu    sync.Mutex
-	tokenCache = map[string]cachedToken{}
+	tokenMu         sync.Mutex
+	tokenCache      = map[string]cachedToken{}
+	errUnauthorized = errors.New("青龙返回 401：应用凭据无效或缺少环境变量权限")
 )
 
 type cachedToken struct {
@@ -44,7 +47,10 @@ type cachedToken struct {
 
 func (q *qinglong) base() string { return strings.TrimRight(q.cfg.BaseURL, "/") }
 
-func (q *qinglong) cacheKey() string { return q.base() + "|" + q.cfg.ClientID }
+func (q *qinglong) cacheKey() string {
+	sum := sha256.Sum256([]byte(q.cfg.ClientSecret))
+	return q.base() + "|" + q.cfg.ClientID + "|" + hex.EncodeToString(sum[:8])
+}
 
 type qlResponse struct {
 	Code    int             `json:"code"`
@@ -108,7 +114,7 @@ func (q *qinglong) call(ctx context.Context, method, path, token string, body an
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode == http.StatusUnauthorized {
 		q.forgetToken()
-		return errors.New("青龙返回 401：应用凭据无效或缺少环境变量权限")
+		return errUnauthorized
 	}
 	var r qlResponse
 	if err := json.Unmarshal(raw, &r); err != nil {
@@ -123,6 +129,23 @@ func (q *qinglong) call(ctx context.Context, method, path, token string, body an
 	return nil
 }
 
+// callAuth 带鉴权调用青龙接口；收到 HTTP 401 时清除缓存 token、重新登录并重试一次。
+func (q *qinglong) callAuth(ctx context.Context, method, path string, body any, out any) error {
+	tok, err := q.token(ctx)
+	if err != nil {
+		return err
+	}
+	err = q.call(ctx, method, path, tok, body, out)
+	if !errors.Is(err, errUnauthorized) {
+		return err
+	}
+	tok, err = q.token(ctx)
+	if err != nil {
+		return err
+	}
+	return q.call(ctx, method, path, tok, body, out)
+}
+
 type qlEnv struct {
 	ID      int    `json:"id"`
 	Name    string `json:"name"`
@@ -132,24 +155,16 @@ type qlEnv struct {
 }
 
 func (q *qinglong) Test(ctx context.Context) error {
-	tok, err := q.token(ctx)
-	if err != nil {
-		return err
-	}
 	var envs []qlEnv
-	return q.call(ctx, http.MethodGet, "/open/envs?searchValue=ferry%3A", tok, nil, &envs)
+	return q.callAuth(ctx, http.MethodGet, "/open/envs?searchValue=ferry%3A", nil, &envs)
 }
 
 // Upsert 按“备注 + 变量名”找到 Ferry 管理的那条变量来更新，找不到就新建；写完确保启用。
 // 不碰备注不是 Ferry 写的变量，手动维护的变量要由使用者在界面上明确接管。
 func (q *qinglong) Upsert(ctx context.Context, p Push) error {
-	tok, err := q.token(ctx)
-	if err != nil {
-		return err
-	}
 	for _, v := range p.Vars {
 		var found []qlEnv
-		if err := q.call(ctx, http.MethodGet, "/open/envs?searchValue="+url.QueryEscape(v.Remarks), tok, nil, &found); err != nil {
+		if err := q.callAuth(ctx, http.MethodGet, "/open/envs?searchValue="+url.QueryEscape(v.Remarks), nil, &found); err != nil {
 			return fmt.Errorf("查询变量 %s 失败：%w", v.Name, err)
 		}
 		var existing *qlEnv
@@ -162,7 +177,7 @@ func (q *qinglong) Upsert(ctx context.Context, p Push) error {
 		id := 0
 		if existing == nil {
 			var created []qlEnv
-			if err := q.call(ctx, http.MethodPost, "/open/envs", tok, []map[string]string{{"name": v.Name, "value": v.Value, "remarks": v.Remarks}}, &created); err != nil {
+			if err := q.callAuth(ctx, http.MethodPost, "/open/envs", []map[string]string{{"name": v.Name, "value": v.Value, "remarks": v.Remarks}}, &created); err != nil {
 				return fmt.Errorf("新建变量 %s 失败：%w", v.Name, err)
 			}
 			if len(created) == 0 {
@@ -172,7 +187,7 @@ func (q *qinglong) Upsert(ctx context.Context, p Push) error {
 		} else {
 			id = existing.ID
 			if existing.Value != v.Value {
-				if err := q.call(ctx, http.MethodPut, "/open/envs", tok, map[string]any{"id": id, "name": v.Name, "value": v.Value, "remarks": v.Remarks}, nil); err != nil {
+				if err := q.callAuth(ctx, http.MethodPut, "/open/envs", map[string]any{"id": id, "name": v.Name, "value": v.Value, "remarks": v.Remarks}, nil); err != nil {
 					return fmt.Errorf("更新变量 %s 失败：%w", v.Name, err)
 				}
 			}
@@ -180,7 +195,7 @@ func (q *qinglong) Upsert(ctx context.Context, p Push) error {
 				continue
 			}
 		}
-		if err := q.call(ctx, http.MethodPut, "/open/envs/enable", tok, []int{id}, nil); err != nil {
+		if err := q.callAuth(ctx, http.MethodPut, "/open/envs/enable", []int{id}, nil); err != nil {
 			return fmt.Errorf("启用变量 %s 失败：%w", v.Name, err)
 		}
 	}

@@ -18,12 +18,13 @@ import (
 // fakeQinglong 按 2026-10-23 实测的青龙 2.23 OpenAPI 行为模拟：
 // 搜索会匹配名字、值和备注；新建收数组返回数组；修改收单个对象；启用收 ID 数组；status 0 为启用。
 type fakeQinglong struct {
-	mu       sync.Mutex
-	envs     []qlEnv
-	nextID   int
-	tokens   int
-	calls    []string
-	rejectTk string
+	mu        sync.Mutex
+	envs      []qlEnv
+	nextID    int
+	tokens    int
+	calls     []string
+	rejectTk  string
+	rejectAll bool
 }
 
 func (f *fakeQinglong) handler(t *testing.T) http.Handler {
@@ -41,7 +42,7 @@ func (f *fakeQinglong) handler(t *testing.T) http.Handler {
 			reply(map[string]any{"token": "tk" + string(rune('0'+f.tokens)), "expiration": time.Now().Add(30 * 24 * time.Hour).Unix()})
 			return
 		}
-		if auth := r.Header.Get("Authorization"); !strings.HasPrefix(auth, "Bearer tk") || auth == "Bearer "+f.rejectTk {
+		if auth := r.Header.Get("Authorization"); f.rejectAll || !strings.HasPrefix(auth, "Bearer tk") || auth == "Bearer "+f.rejectTk {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -146,15 +147,42 @@ func TestQinglongTokenRefreshAndErrors(t *testing.T) {
 	if err := a.Test(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// 旧 token 失效返回 401 时，应自动清除缓存、重新换取一次 token 并重试成功。
 	f.rejectTk = "tk1"
-	if err := a.Test(ctx); err == nil || !strings.Contains(err.Error(), "401") {
-		t.Errorf("token 失效时应报 401：%v", err)
-	}
 	if err := a.Test(ctx); err != nil {
-		t.Errorf("401 之后应重新换 token：%v", err)
+		t.Fatalf("token 失效后应自动重新登录并重试成功：%v", err)
 	}
 	if f.tokens != 2 {
 		t.Errorf("换 token 次数 = %d，期望 2", f.tokens)
+	}
+	// 重新登录后依旧 401 时，应只重试一次并返回 401 错误。
+	f.rejectAll = true
+	beforeTokens := f.tokens
+	if err := a.Test(ctx); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("持续返回 401 时应报错：%v", err)
+	}
+	if f.tokens != beforeTokens+1 {
+		t.Errorf("持续 401 应只重新换 token 一次，实际换了 %d 次", f.tokens-beforeTokens)
+	}
+	f.rejectAll = false
+
+	// 同地址同 client_id 但 client_secret 不同时，不得复用已缓存的 token。
+	ts := httptest.NewServer(f.handler(t))
+	defer ts.Close()
+	f.rejectTk = ""
+	goodAdapter, err := New(KindQinglong, Config{BaseURL: ts.URL, ClientID: "shared-app", ClientSecret: "secret"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := goodAdapter.Test(ctx); err != nil {
+		t.Fatalf("正确密钥测试失败：%v", err)
+	}
+	wrongSecretAdapter, err := New(KindQinglong, Config{BaseURL: ts.URL, ClientID: "shared-app", ClientSecret: "wrong-secret"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wrongSecretAdapter.Test(ctx); err == nil {
+		t.Error("错误 client_secret 不应命中正确密钥的 token 缓存")
 	}
 
 	bad, _ := New(KindQinglong, Config{BaseURL: "http://127.0.0.1:1", ClientID: "x", ClientSecret: "very-secret-value"}, nil)
@@ -204,6 +232,16 @@ func TestWebhook(t *testing.T) {
 	_ = tmpl.Upsert(context.Background(), push(Var{Name: "A", Value: "v"}))
 	if string(got.body) != `{"cookie":"v","from":"ninebot"}` {
 		t.Errorf("模板正文 = %s", got.body)
+	}
+	tmplDot, err := New(KindWebhook, Config{URL: ts.URL, Body: `{"token":"{{.VarMap.MY_TOKEN}}","ck":"{{index .VarMap "JD_COOKIE"}}","fallback":"{{.VarMap.FERRY_TEST}}"}`}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tmplDot.Test(context.Background()); err != nil {
+		t.Fatalf("带自定义 VarMap 模板的 Test 应当通过：%v", err)
+	}
+	if string(got.body) != `{"token":"test","ck":"test","fallback":"test"}` {
+		t.Errorf("模板测试正文 = %s", got.body)
 	}
 	if err := a.Upsert(context.Background(), push(Var{Name: "fail"})); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Errorf("对方返回 500 时应报错：%v", err)

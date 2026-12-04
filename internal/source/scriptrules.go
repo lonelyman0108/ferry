@@ -20,7 +20,6 @@ type ScriptSource struct {
 	IdentityField string          `json:"identity_field,omitempty"`
 	Notify        string          `json:"notify"`
 	MinInterval   int             `json:"min_interval"`
-	Debug         bool            `json:"debug,omitempty"`
 	Matchers      []ScriptMatcher `json:"matchers"`
 	Fields        []ScriptField   `json:"fields"`
 }
@@ -52,7 +51,7 @@ func BuildScriptRules(docs []Doc) (ScriptRules, string) {
 		}
 		need := d.MatcherNeedsBody()
 		s := ScriptSource{
-			Key: d.Key, Name: d.Name, IdentityField: d.IdentityField, Notify: d.Notify, Debug: d.Debug,
+			Key: d.Key, Name: d.Name, IdentityField: d.IdentityField, Notify: d.Notify,
 			Matchers: []ScriptMatcher{}, Fields: []ScriptField{},
 		}
 		if d.MinInterval != nil {

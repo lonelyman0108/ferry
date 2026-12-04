@@ -205,7 +205,7 @@ func TestSourceIconFitsLargestImage(t *testing.T) {
 				t.Fatalf("删列：%v", err)
 			}
 			now := time.Now()
-			old := map[string]any{"key": "old", "name": "旧来源", "enabled": true, "merge_window_sec": 60, "notify_mode": "always", "min_interval_sec": 60, "debug": false, "review_mode": "auto", "created_at": now, "updated_at": now}
+			old := map[string]any{"key": "old", "name": "旧来源", "enabled": true, "merge_window_sec": 60, "notify_mode": "always", "min_interval_sec": 60, "review_mode": "auto", "created_at": now, "updated_at": now}
 			if err := s.DB.Table("sources").Create(old).Error; err != nil {
 				t.Fatal(err)
 			}
@@ -289,6 +289,96 @@ func TestRepoAndSourceOrigin(t *testing.T) {
 			}
 			if gotSrc.OriginRepoID == nil || *gotSrc.OriginRepoID != repo.ID || gotSrc.OriginVersion != 2 || gotSrc.OriginPath != "sources/ninebot/source.json" {
 				t.Errorf("读回来处 = %+v", gotSrc)
+			}
+		})
+	}
+}
+
+func TestSQLiteDSNAppendsMissingPragmas(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "无查询参数",
+			in:   "ferry.db",
+			want: "ferry.db?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+		},
+		{
+			name: "含非 pragma 参数时补齐全部默认 pragma",
+			in:   "ferry.db?cache=shared",
+			want: "ferry.db?cache=shared&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
+		},
+		{
+			name: "保留已有自定义 pragma 并仅补齐缺失项",
+			in:   "ferry.db?_pragma=busy_timeout(10000)&_pragma=FOREIGN_KEYS=0",
+			want: "ferry.db?_pragma=busy_timeout(10000)&_pragma=FOREIGN_KEYS=0&_pragma=journal_mode(WAL)",
+		},
+		{
+			name: "全部 pragma 已存在时保持原样",
+			in:   "ferry.db?_pragma=foreign_keys(1)&_pragma=journal_mode(DELETE)&_pragma=busy_timeout(2000)",
+			want: "ferry.db?_pragma=foreign_keys(1)&_pragma=journal_mode(DELETE)&_pragma=busy_timeout(2000)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sqliteDSN(tc.in); got != tc.want {
+				t.Errorf("sqliteDSN(%q) = %q，期望 %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// 验证带额外参数的真实 SQLite 连接确实启用了外键、WAL 与 busy_timeout。
+	dsn := filepath.Join(t.TempDir(), "with_query.db") + "?mode=rwc&_pragma=busy_timeout(8000)"
+	s, err := Open(config.Database{Driver: config.DriverSQLite, DSN: dsn})
+	if err != nil {
+		t.Fatalf("打开带查询参数的 SQLite 失败：%v", err)
+	}
+	defer s.Close()
+	var fk, busy int
+	var journal string
+	if err := s.DB.Raw("PRAGMA foreign_keys").Scan(&fk).Error; err != nil || fk != 1 {
+		t.Errorf("PRAGMA foreign_keys = %d, err = %v，期望 1", fk, err)
+	}
+	if err := s.DB.Raw("PRAGMA journal_mode").Scan(&journal).Error; err != nil || !strings.EqualFold(journal, "wal") {
+		t.Errorf("PRAGMA journal_mode = %q, err = %v，期望 wal", journal, err)
+	}
+	if err := s.DB.Raw("PRAGMA busy_timeout").Scan(&busy).Error; err != nil || busy != 8000 {
+		t.Errorf("PRAGMA busy_timeout = %d, err = %v，期望 8000", busy, err)
+	}
+}
+
+func TestIdentityProbeFieldsAndSourceInterval(t *testing.T) {
+	for driver, s := range testStores(t) {
+		t.Run(driver, func(t *testing.T) {
+			src := Source{Key: "probe_src", Name: "定时检测来源", Enabled: true, NotifyMode: "always", ProbeIntervalHours: 12}
+			if err := s.DB.Create(&src).Error; err != nil {
+				t.Fatalf("创建来源失败：%v", err)
+			}
+			now := time.Now().Round(time.Second)
+			ident := Identity{
+				SourceID:       src.ID,
+				Key:            "acc-1",
+				Note:           "主力账号",
+				ProbeStatus:    ProbeStatusValid,
+				ProbeCheckedAt: &now,
+				ProbeMessage:   "HTTP 200",
+				LastSeenAt:     now,
+			}
+			if err := s.DB.Create(&ident).Error; err != nil {
+				t.Fatalf("创建身份失败：%v", err)
+			}
+			var gotSrc Source
+			if err := s.DB.First(&gotSrc, src.ID).Error; err != nil || gotSrc.ProbeIntervalHours != 12 {
+				t.Errorf("读回来源 ProbeIntervalHours = %d, err = %v", gotSrc.ProbeIntervalHours, err)
+			}
+			var gotIdent Identity
+			if err := s.DB.First(&gotIdent, ident.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if gotIdent.Note != "主力账号" || gotIdent.ProbeStatus != ProbeStatusValid || gotIdent.ProbeCheckedAt == nil || gotIdent.ProbeMessage != "HTTP 200" {
+				t.Errorf("读回身份 = %+v", gotIdent)
 			}
 		})
 	}

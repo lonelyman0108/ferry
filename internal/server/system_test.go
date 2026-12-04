@@ -77,6 +77,24 @@ func TestSystemUpdate(t *testing.T) {
 	if hits.Load() != 4 || u.Error == "" || u.Newer {
 		t.Errorf("强制重查、没有发布过版本 = %+v", u)
 	}
+
+	// 临时网络错误不应被缓存 1 小时：清掉缓存后首次失败，下一次非强制请求应立即重试成功。
+	h.srv.updateMu.Lock()
+	h.srv.update = nil
+	h.srv.updateMu.Unlock()
+	status = http.StatusBadGateway
+	h.do("GET", "/api/v1/system/update", nil, &u)
+	if u.Error == "" {
+		t.Errorf("502 应返回错误：%+v", u)
+	}
+	status = http.StatusFound
+	location = "https://github.com/lonelyman0108/ferry/releases/tag/v0.3.0"
+	buildinfo.Version = "0.2.0"
+	u = updateView{}
+	h.do("GET", "/api/v1/system/update", nil, &u)
+	if u.Error != "" || !u.Newer || u.Latest != "v0.3.0" || hits.Load() != 6 {
+		t.Errorf("临时错误后再次请求应重新查询并恢复成功：hits=%d %+v", hits.Load(), u)
+	}
 }
 
 func TestNetworkSettings(t *testing.T) {
@@ -121,6 +139,33 @@ func TestNetworkSettings(t *testing.T) {
 	if code := h.do("POST", "/api/v1/settings/network/test", map[string]string{"mode": "direct"}, &tr); code != 200 || !tr.OK {
 		t.Fatalf("测试连接 = %d %+v", code, tr)
 	}
+
+	// 管理界面地址校验、保存、未传时保留以及清空。
+	if code := h.do("PUT", "/api/v1/settings/network", map[string]string{
+		"mode":      "direct",
+		"admin_url": "ftp://invalid.example.com",
+	}, nil); code != 400 {
+		t.Errorf("非法管理界面地址应返回 400，实际 = %d", code)
+	}
+	if code := h.do("PUT", "/api/v1/settings/network", map[string]string{
+		"mode":      "direct",
+		"admin_url": "https://ferry.example.com/",
+	}, &view); code != 200 || view.AdminURL != "https://ferry.example.com" {
+		t.Fatalf("保存管理界面地址 = %d %+v", code, view)
+	}
+	// 不传 admin_url 更新其它字段时保留原值。
+	if code := h.do("PUT", "/api/v1/settings/network", map[string]string{
+		"mode": "direct",
+	}, &view); code != 200 || view.AdminURL != "https://ferry.example.com" {
+		t.Fatalf("未传 admin_url 时应保留原值 = %d %+v", code, view)
+	}
+	// 传空字符串清空 admin_url。
+	if code := h.do("PUT", "/api/v1/settings/network", map[string]string{
+		"mode":      "direct",
+		"admin_url": "",
+	}, &view); code != 200 || view.AdminURL != "" {
+		t.Fatalf("清空 admin_url = %d %+v", code, view)
+	}
 }
 
 func TestNewerVersion(t *testing.T) {
@@ -133,6 +178,12 @@ func TestNewerVersion(t *testing.T) {
 		{"v1.0.0", "0.9.9", true},
 		{"v0.1.0", "0.1.0", false},
 		{"v0.1.0", "0.2.0", false},
+		{"v1.0.0", "v1.0.0-rc.1", true},
+		{"v1.0.0-rc.1", "v1.0.0", false},
+		{"v1.0.0-rc.2", "v1.0.0-rc.1", true},
+		{"v1.0.0-rc.10", "v1.0.0-rc.2", true},
+		{"v1.0.0-beta.1", "v1.0.0-alpha.1", true},
+		{"v1.0.0-rc.1", "v1.0.0-rc.1", false},
 		{"v0.2.0", "dev", false},
 		{"v0.2.0", "edge", false},
 		{"edge", "0.2.0", false},

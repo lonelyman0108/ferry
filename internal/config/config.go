@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/go-sql-driver/mysql"
 	"gopkg.in/yaml.v3"
 )
 
@@ -30,6 +32,8 @@ type Config struct {
 	Database Database `yaml:"database"`
 	// MasterKey 是 base64 编码的 32 字节密钥，用来加密敏感字段；丢失后这些字段无法解密。
 	MasterKey string `yaml:"master_key,omitempty"`
+	// TrustedProxies 是受信任的反向代理 IP 或 CIDR 列表，仅命中时采信转发头。
+	TrustedProxies []string `yaml:"trusted_proxies,omitempty"`
 	// Sources 记录每一项从哪里来，给初始化向导和系统信息页用，不写进文件。
 	Sources Sources `yaml:"-"`
 }
@@ -44,10 +48,11 @@ const (
 // Sources 是各配置项的来源：SourceFile、SourceEnv、SourceDefault，没给出时为空。
 // Env 是给出这一项的环境变量名，来源不是环境变量时为空。
 type Sources struct {
-	Listen    Source `json:"listen"`
-	Driver    Source `json:"driver"`
-	DSN       Source `json:"dsn"`
-	MasterKey Source `json:"master_key"`
+	Listen         Source `json:"listen"`
+	Driver         Source `json:"driver"`
+	DSN            Source `json:"dsn"`
+	MasterKey      Source `json:"master_key"`
+	TrustedProxies Source `json:"trusted_proxies,omitempty"`
 }
 
 // Source 是一个配置项的来源。
@@ -105,6 +110,10 @@ func Load(path string) (*Config, error) {
 				*v.dst, *v.src = v.val, Source{From: file}
 			}
 		}
+		if list := normalizeProxies(f.TrustedProxies); len(list) > 0 {
+			c.TrustedProxies = list
+			c.Sources.TrustedProxies = Source{From: file}
+		}
 	case errors.Is(err, fs.ErrNotExist):
 	default:
 		return nil, err
@@ -138,7 +147,27 @@ func (c *Config) fromEnv() error {
 			*o.src(&c.Sources) = Source{From: SourceEnv, Env: o.name}
 		}
 	}
+	if v, ok := os.LookupEnv("FERRY_TRUSTED_PROXIES"); ok && strings.TrimSpace(v) != "" {
+		if list := splitProxies(v); len(list) > 0 {
+			c.TrustedProxies = list
+			c.Sources.TrustedProxies = Source{From: SourceEnv, Env: "FERRY_TRUSTED_PROXIES"}
+		}
+	}
 	return nil
+}
+
+func splitProxies(raw string) []string {
+	return normalizeProxies(strings.Split(raw, ","))
+}
+
+func normalizeProxies(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s := strings.TrimSpace(item); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Complete 表示数据库驱动、连接串和主密钥都已给出，可以直接启动，不用走初始化向导。
@@ -166,25 +195,32 @@ func ParseURL(raw string) (Database, error) {
 		if err != nil {
 			return Database{}, err
 		}
-		if u.Host == "" || strings.Trim(u.Path, "/") == "" {
+		dbName := strings.Trim(u.Path, "/")
+		if u.Host == "" || dbName == "" {
 			return Database{}, errors.New("mysql:// 地址须包含主机和数据库名")
 		}
 		q := u.Query()
-		for k, v := range map[string]string{"charset": "utf8mb4", "parseTime": "True", "loc": "UTC"} {
+		for k, v := range map[string]string{"charset": "utf8mb4", "parseTime": "true", "loc": "UTC"} {
 			if q.Get(k) == "" {
 				q.Set(k, v)
 			}
 		}
-		dsn := ""
-		if u.User != nil {
-			dsn = u.User.Username()
-			if p, ok := u.User.Password(); ok {
-				dsn += ":" + p
-			}
-			dsn += "@"
+		mc, err := mysql.ParseDSN("tcp(127.0.0.1:3306)/x?" + q.Encode())
+		if err != nil {
+			return Database{}, fmt.Errorf("mysql:// 查询参数无效：%w", err)
 		}
-		dsn += "tcp(" + u.Host + ")/" + strings.Trim(u.Path, "/") + "?" + q.Encode()
-		return Database{Driver: DriverMySQL, DSN: dsn}, nil
+		mc.User = ""
+		mc.Passwd = ""
+		if u.User != nil {
+			mc.User = u.User.Username()
+			if p, ok := u.User.Password(); ok {
+				mc.Passwd = p
+			}
+		}
+		mc.Net = "tcp"
+		mc.Addr = u.Host
+		mc.DBName = dbName
+		return Database{Driver: DriverMySQL, DSN: mc.FormatDSN()}, nil
 	default:
 		return Database{}, fmt.Errorf("不支持的数据库类型：%s", scheme)
 	}
@@ -211,6 +247,15 @@ func (c *Config) Validate() error {
 	}
 	if _, err := c.Key(); err != nil {
 		return err
+	}
+	for _, raw := range c.TrustedProxies {
+		if _, err := netip.ParsePrefix(raw); err == nil {
+			continue
+		}
+		if _, err := netip.ParseAddr(raw); err == nil {
+			continue
+		}
+		return fmt.Errorf("trusted_proxies 中的 %q 不是合法的 IP 或 CIDR 网段", raw)
 	}
 	return nil
 }
@@ -240,8 +285,14 @@ func (c *Config) Save(path string) error {
 	if f := c.Sources.Listen.From; f != SourceEnv && f != SourceDefault {
 		out.Listen = c.Listen
 	}
+	if c.Sources.TrustedProxies.From != SourceEnv && len(c.TrustedProxies) > 0 {
+		out.TrustedProxies = normalizeProxies(c.TrustedProxies)
+	}
 	data, err := yaml.Marshal(out)
 	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".ferry-*.yaml")

@@ -159,7 +159,6 @@ func TestSourcesImportPreviewAndApply(t *testing.T) {
 		Key:    "risky",
 		Name:   "外部探测来源",
 		Notify: source.NotifyChanged,
-		Debug:  true,
 		Matchers: []source.MatcherDoc{
 			{Name: "api", Host: "api.example.com"},
 		},
@@ -208,8 +207,8 @@ func TestSourcesImportPreviewAndApply(t *testing.T) {
 	if !preview.Items[0].Conflict || !preview.Items[0].LocalModified || preview.Items[0].ExistingID != created.ID {
 		t.Errorf("第 1 项冲突状态不对：%+v", preview.Items[0])
 	}
-	if len(preview.Items[1].Violations) == 0 || len(preview.Items[1].Warnings) != 2 {
-		t.Errorf("第 2 项应包含硬规则违规和 2 条警告：%+v", preview.Items[1])
+	if len(preview.Items[1].Violations) == 0 || len(preview.Items[1].Warnings) != 1 || preview.Items[1].Warnings[0].Code != sourcecheck.CodeNotifyNotAlways {
+		t.Errorf("第 2 项应包含硬规则违规和 1 条通知模式警告：%+v", preview.Items[1])
 	}
 
 	// 未勾选风险确认时，第 2 项应当失败，第 1 项选择覆盖更新应当成功，且保留原身份记录。
@@ -275,6 +274,8 @@ func TestReposAndSourceOrigin(t *testing.T) {
 	doc := ninebotDoc(t)
 	curVersion := 1
 	svgIcon := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#111827"/></svg>`
+	sourceFetches := 0
+	iconFetches := 0
 
 	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		curDoc := doc
@@ -305,8 +306,10 @@ func TestReposAndSourceOrigin(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(idx)
 		case "/sources/ninebot/source.json":
+			sourceFetches++
 			_, _ = w.Write(envBytes)
 		case "/sources/ninebot/icon.svg":
+			iconFetches++
 			_, _ = w.Write([]byte(svgIcon))
 		default:
 			http.NotFound(w, r)
@@ -320,8 +323,11 @@ func TestReposAndSourceOrigin(t *testing.T) {
 	if code := h.do("GET", "/api/v1/repos", nil, &repos); code != 200 || len(repos) != 1 || !repos[0].Official || len(repos[0].Items) != 1 {
 		t.Fatalf("首次加载仓库列表 = %d %+v", code, repos)
 	}
-	if repos[0].Items[0].Status != "not_imported" || !strings.HasPrefix(repos[0].Items[0].Icon, "data:image/svg+xml;base64,") {
-		t.Fatalf("未导入状态或图标未解析 = %+v", repos[0].Items[0])
+	if repos[0].Items[0].Status != "not_imported" || repos[0].Items[0].Source != nil {
+		t.Fatalf("刷新索引时应仅加载轻量摘要，不预拉 source.json：%+v", repos[0].Items[0])
+	}
+	if sourceFetches != 0 || iconFetches != 0 {
+		t.Errorf("首次列仓库不应串行拉取单条来源与图标：source=%d icon=%d", sourceFetches, iconFetches)
 	}
 
 	// 官方仓库不可删除，但可停用与启用。
@@ -329,9 +335,17 @@ func TestReposAndSourceOrigin(t *testing.T) {
 		t.Errorf("删除官方仓库应返回 400，实际 = %d", code)
 	}
 
-	// 导入官方仓库中的 ninebot 来源并记录出处。
+	// 按需拉取单条来源详情与图标。
 	repoID := repos[0].ID
-	item := repos[0].Items[0]
+	var item repoItemView
+	if code := h.do("GET", "/api/v1/repos/"+itoa(repoID)+"/items/ninebot", nil, &item); code != 200 || item.Source == nil || !strings.HasPrefix(item.Icon, "data:image/svg+xml;base64,") {
+		t.Fatalf("按需拉取来源详情 = %d %+v", code, item)
+	}
+	if sourceFetches != 1 || iconFetches != 1 {
+		t.Errorf("按需拉取次数 = source:%d icon:%d，期望各 1", sourceFetches, iconFetches)
+	}
+
+	// 导入官方仓库中的 ninebot 来源并记录出处。
 	var applyOut importApplyOutput
 	if code := h.do("POST", "/api/v1/sources/import", importApplyInput{
 		Items: []importApplyItem{
@@ -459,11 +473,21 @@ func TestReposAndSourceOrigin(t *testing.T) {
 	if code := h.do("POST", "/api/v1/repos", map[string]any{
 		"name": "第三方测试仓库",
 		"url":  thirdSrv.URL + "/index.json",
-	}, &customRepo); code != 201 || customRepo.GitHubURL || len(customRepo.Items) != 1 || customRepo.Items[0].FetchError == "" {
+	}, &customRepo); code != 201 || customRepo.GitHubURL || len(customRepo.Items) != 1 {
 		t.Fatalf("添加第三方仓库 = %d %+v", code, customRepo)
 	}
-	if code := h.do("DELETE", "/api/v1/repos/"+itoa(customRepo.ID), nil, nil); code != 204 {
-		t.Errorf("删除第三方仓库应返回 204，实际 = %d", code)
+	// 按需拉取单条来源时校验 SHA-256 摘要，不匹配时返回 FetchError。
+	var badItem repoItemView
+	if code := h.do("GET", "/api/v1/repos/"+itoa(customRepo.ID)+"/items/bad_hash", nil, &badItem); code != 200 || badItem.FetchError == "" {
+		t.Fatalf("按需校验摘要不匹配 = %d %+v", code, badItem)
+	}
+	// 非法混合 ID 须被严格拒绝。
+	if code := h.do("DELETE", "/api/v1/repos/"+itoa(customRepo.ID)+"abc", nil, nil); code != 400 {
+		t.Errorf("非法仓库 ID 应返回 400，实际 = %d", code)
+	}
+	var delRes map[string]bool
+	if code := h.do("DELETE", "/api/v1/repos/"+itoa(customRepo.ID), nil, &delRes); code != 200 || !delRes["ok"] {
+		t.Errorf("删除第三方仓库应返回 200 ok，实际 = %d %+v", code, delRes)
 	}
 }
 

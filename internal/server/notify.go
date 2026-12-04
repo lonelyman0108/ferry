@@ -47,15 +47,42 @@ func (s *Server) sealChannel(c *store.Channel, cfg notify.Config) error {
 	return err
 }
 
-// notifier 构造通知服务；发送结果以 system 身份写审计。
+// notifier 返回缓存的通知服务，供事件总线与优雅停机共用；发送结果以 system 身份写审计。
 func (s *Server) notifier() (*notify.Service, error) {
-	if s.store() == nil {
+	s.mu.RLock()
+	if s.notifySvc != nil {
+		svc := s.notifySvc
+		s.mu.RUnlock()
+		return svc, nil
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.notifySvc != nil {
+		return s.notifySvc, nil
+	}
+	if s.st == nil {
 		return nil, errors.New("尚未初始化")
 	}
-	db := s.store().DB
-	return &notify.Service{DB: db, HTTP: s.HTTP, Decrypt: s.channelConfig, Audit: func(action, target, detail string) {
-		_ = db.Create(&store.AuditLog{Actor: "system", Action: store.TruncateUTF8(action, 64), Target: store.TruncateUTF8(target, 128), Detail: detail, At: s.now()}).Error
-	}}, nil
+	db := s.st.DB
+	svc := &notify.Service{
+		DB:          db,
+		HTTP:        s.HTTP,
+		Decrypt:     s.channelConfig,
+		BaseContext: s.baseCtx,
+		Audit: func(action, target, detail string) {
+			_ = db.Create(&store.AuditLog{
+				Actor:  "system",
+				Action: store.TruncateUTF8(action, 64),
+				Target: store.TruncateUTF8(target, 128),
+				Detail: detail,
+				At:     s.now(),
+			}).Error
+		},
+	}
+	s.notifySvc = svc
+	return svc, nil
 }
 
 type channelInput struct {
@@ -170,6 +197,10 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if name := strings.TrimSpace(in.Name); name != "" {
+		if len(name) > 64 {
+			writeError(w, http.StatusBadRequest, "名称不能为空，且不超过 64 个字节")
+			return
+		}
 		c.Name = name
 	}
 	if in.Enabled != nil {
@@ -275,6 +306,69 @@ func (s *Server) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+type channelTestInput struct {
+	ID     uint          `json:"id,omitempty"`
+	Name   string        `json:"name,omitempty"`
+	Kind   string        `json:"kind"`
+	Config notify.Config `json:"config"`
+}
+
+// handleTestChannelDraft 在保存前测试草稿通知渠道配置；传入 id 且密钥字段留空时复用已保存的密钥。
+func (s *Server) handleTestChannelDraft(w http.ResponseWriter, r *http.Request) {
+	var in channelTestInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	kind := strings.TrimSpace(in.Kind)
+	name := strings.TrimSpace(in.Name)
+	var cfg notify.Config
+	if in.ID != 0 {
+		var existing store.Channel
+		if err := s.store().DB.WithContext(r.Context()).First(&existing, in.ID).Error; err != nil {
+			s.writeFindError(w, r, err, "通知渠道不存在")
+			return
+		}
+		if kind == "" {
+			kind = existing.Kind
+		} else if kind != existing.Kind {
+			writeError(w, http.StatusBadRequest, "通知渠道类型不可修改")
+			return
+		}
+		if name == "" {
+			name = existing.Name
+		}
+		old, err := s.channelConfig(existing)
+		if err != nil {
+			s.internalError(w, r, err)
+			return
+		}
+		cfg = notify.Normalize(kind, in.Config).MergeSecrets(old)
+	} else {
+		cfg = notify.Normalize(kind, in.Config)
+	}
+	if err := notify.Validate(kind, cfg); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	label := name
+	if label == "" {
+		label = "草稿配置"
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	m := notify.Message{Event: "test", Title: "Ferry：测试通知", Body: "通知渠道「" + label + "」配置正确，可正常接收通知。", At: s.now()}
+	result := map[string]any{"ok": true}
+	if err := notify.Send(ctx, s.HTTP, kind, cfg, m); err != nil {
+		result = map[string]any{"ok": false, "error": err.Error()}
+	}
+	auditName := name
+	if auditName == "" {
+		auditName = "draft"
+	}
+	s.audit(r, identityFrom(r.Context()).actor(), "channel.test", "channel:"+auditName, fmt.Sprint(result["ok"]))
+	writeJSON(w, http.StatusOK, result)
+}
+
 type ruleInput struct {
 	Name       string   `json:"name"`
 	Events     []string `json:"events"`
@@ -312,24 +406,43 @@ func (in ruleInput) apply(db *gorm.DB, r *store.NotifyRule) error {
 	for _, t := range events.Types {
 		known[t] = true
 	}
+	dedupEvents := make([]string, 0, len(in.Events))
+	seenEvents := map[string]bool{}
 	for _, e := range in.Events {
 		if !known[e] {
 			return fmt.Errorf("未知事件类型 %q，可选：%s", e, strings.Join(events.Types, "、"))
+		}
+		if !seenEvents[e] {
+			seenEvents[e] = true
+			dedupEvents = append(dedupEvents, e)
 		}
 	}
 	if len(in.ChannelIDs) == 0 {
 		return errors.New("至少选择一个通知渠道")
 	}
+	dedupChannels := make([]uint, 0, len(in.ChannelIDs))
+	seenChannels := map[uint]bool{}
+	for _, cid := range in.ChannelIDs {
+		if !seenChannels[cid] {
+			seenChannels[cid] = true
+			dedupChannels = append(dedupChannels, cid)
+		}
+	}
 	var n int64
-	if err := db.Model(&store.Channel{}).Where("id IN ?", in.ChannelIDs).Count(&n).Error; err != nil || int(n) != len(in.ChannelIDs) {
+	if err := db.Model(&store.Channel{}).Where("id IN ?", dedupChannels).Count(&n).Error; err != nil || int(n) != len(dedupChannels) {
 		return errors.New("部分所选通知渠道不存在")
 	}
-	if in.SourceKeys == nil {
-		in.SourceKeys = []string{}
+	dedupSources := make([]string, 0, len(in.SourceKeys))
+	seenSources := map[string]bool{}
+	for _, k := range in.SourceKeys {
+		if !seenSources[k] {
+			seenSources[k] = true
+			dedupSources = append(dedupSources, k)
+		}
 	}
-	evs, _ := json.Marshal(in.Events)
-	srcs, _ := json.Marshal(in.SourceKeys)
-	chans, _ := json.Marshal(in.ChannelIDs)
+	evs, _ := json.Marshal(dedupEvents)
+	srcs, _ := json.Marshal(dedupSources)
+	chans, _ := json.Marshal(dedupChannels)
 	r.Name, r.Events, r.SourceKeys, r.ChannelIDs = name, string(evs), string(srcs), string(chans)
 	if in.Enabled != nil {
 		r.Enabled = *in.Enabled
@@ -444,11 +557,15 @@ func (s *Server) checkMitm(ctx context.Context) {
 		if m.MitmHash == "" {
 			continue
 		}
+		// 从未下载订阅文件且从未连通的订阅无需发送 MITM 变更通知。
+		if m.FileFetchedAt == nil && m.LastFetchedAt == nil && m.TransportLastAt == nil {
+			continue
+		}
 		v, err := s.viewSubscription(r, m, all)
 		if err != nil {
 			slog.Error("生成订阅链接失败", "err", err)
 			continue
 		}
-		s.Bus.Publish(events.Event{Type: events.MitmChanged, At: s.now(), Subject: m.Name, Link: v.Links.InstallURL})
+		s.Bus.Publish(events.Event{Type: events.MitmChanged, At: s.now(), SubscriptionID: m.ID, Subject: m.Name, Link: v.Links.InstallURL})
 	}
 }

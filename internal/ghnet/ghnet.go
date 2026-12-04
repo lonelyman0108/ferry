@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -236,7 +237,7 @@ func SaveConfig(ctx context.Context, db *gorm.DB, box *secret.Box, cfg Config) e
 		{Key: SettingMirrorPrefix, Value: cfg.MirrorPrefix, UpdatedAt: now},
 		{Key: SettingProxyURL, Value: sealedProxy, UpdatedAt: now},
 	}
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, e := range entries {
 			if err := tx.Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "key"}},
@@ -247,6 +248,141 @@ func SaveConfig(ctx context.Context, db *gorm.DB, box *secret.Box, cfg Config) e
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	invalidateIfChanged(effectiveTransportKey(cfg))
+	return nil
+}
+
+type transportKey struct {
+	mode         string
+	mirrorPrefix string
+	proxyURL     string
+}
+
+func effectiveTransportKey(cfg Config) transportKey {
+	switch cfg.Mode {
+	case ModeMirror:
+		return transportKey{mode: ModeMirror, mirrorPrefix: cfg.MirrorPrefix}
+	case ModeProxy:
+		return transportKey{mode: ModeProxy, proxyURL: cfg.ProxyURL}
+	default:
+		return transportKey{mode: ModeDirect}
+	}
+}
+
+var (
+	transportMu    sync.Mutex
+	cachedKey      transportKey
+	cachedDirectRT *http.Transport
+	cachedProxyRT  *http.Transport
+)
+
+func newDirectTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func newProxyTransport(pu *url.URL) *http.Transport {
+	return &http.Transport{
+		Proxy: func(r *http.Request) (*url.URL, error) {
+			if IsGitHubHost(r.URL.Hostname()) {
+				return pu, nil
+			}
+			return nil, nil
+		},
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+// CloseIdle 关闭并重置共享传输层缓存中的空闲连接。
+func CloseIdle() {
+	transportMu.Lock()
+	oldDirect, oldProxy := cachedDirectRT, cachedProxyRT
+	cachedDirectRT, cachedProxyRT = nil, nil
+	cachedKey = transportKey{}
+	transportMu.Unlock()
+	if oldDirect != nil {
+		oldDirect.CloseIdleConnections()
+	}
+	if oldProxy != nil {
+		oldProxy.CloseIdleConnections()
+	}
+}
+
+func invalidateIfChanged(key transportKey) {
+	transportMu.Lock()
+	if cachedDirectRT == nil || cachedKey == key {
+		transportMu.Unlock()
+		return
+	}
+	oldDirect, oldProxy := cachedDirectRT, cachedProxyRT
+	cachedDirectRT, cachedProxyRT = nil, nil
+	cachedKey = transportKey{}
+	transportMu.Unlock()
+	if oldDirect != nil {
+		oldDirect.CloseIdleConnections()
+	}
+	if oldProxy != nil {
+		oldProxy.CloseIdleConnections()
+	}
+}
+
+func sharedTransports(cfg Config) (*http.Transport, *http.Transport, error) {
+	key := effectiveTransportKey(cfg)
+	transportMu.Lock()
+	if cachedDirectRT != nil && cachedKey == key {
+		d, p := cachedDirectRT, cachedProxyRT
+		transportMu.Unlock()
+		return d, p, nil
+	}
+	transportMu.Unlock()
+
+	var proxyRT *http.Transport
+	if cfg.Mode == ModeProxy && cfg.ProxyURL != "" {
+		pu, err := url.Parse(cfg.ProxyURL)
+		if err != nil {
+			return nil, nil, err
+		}
+		proxyRT = newProxyTransport(pu)
+	}
+	directRT := newDirectTransport()
+
+	transportMu.Lock()
+	if cachedDirectRT != nil && cachedKey == key {
+		// 并发初始化时已有其他协程完成同配置构建，关闭刚建的未用传输层并复用已缓存实例。
+		d, p := cachedDirectRT, cachedProxyRT
+		transportMu.Unlock()
+		directRT.CloseIdleConnections()
+		if proxyRT != nil {
+			proxyRT.CloseIdleConnections()
+		}
+		return d, p, nil
+	}
+	oldDirect, oldProxy := cachedDirectRT, cachedProxyRT
+	cachedKey, cachedDirectRT, cachedProxyRT = key, directRT, proxyRT
+	transportMu.Unlock()
+
+	if oldDirect != nil {
+		oldDirect.CloseIdleConnections()
+	}
+	if oldProxy != nil {
+		oldProxy.CloseIdleConnections()
+	}
+	return directRT, proxyRT, nil
 }
 
 type githubRoundTripper struct {
@@ -288,28 +424,35 @@ func (rt *githubRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 }
 
-// NewHTTPClient 构造按给定网络配置出站的 HTTP 客户端。base 为 nil 时使用标准传输层。
+// NewHTTPClient 构造按给定网络配置出站的 HTTP 客户端。base 为 nil 时复用按有效网络配置缓存的共享传输层。
 func NewHTTPClient(cfg Config, timeout time.Duration, base http.RoundTripper) (*http.Client, error) {
 	cfg.Normalize()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	directRT := base
-	if directRT == nil {
-		directRT = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          32,
-			IdleConnTimeout:       60 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
-	}
 
 	grt := &githubRoundTripper{
-		cfg:      cfg,
-		directRT: directRT,
+		cfg: cfg,
+	}
+
+	if base == nil {
+		directRT, proxyRT, err := sharedTransports(cfg)
+		if err != nil {
+			return nil, err
+		}
+		grt.directRT = directRT
+		if proxyRT != nil {
+			grt.proxyRT = proxyRT
+		}
+	} else {
+		grt.directRT = base
+		if cfg.Mode == ModeProxy && cfg.ProxyURL != "" {
+			pu, err := url.Parse(cfg.ProxyURL)
+			if err != nil {
+				return nil, err
+			}
+			grt.proxyRT = newProxyTransport(pu)
+		}
 	}
 
 	if cfg.Mode == ModeMirror && cfg.MirrorPrefix != "" {
@@ -319,27 +462,6 @@ func NewHTTPClient(cfg Config, timeout time.Duration, base http.RoundTripper) (*
 		}
 		grt.mirrorBaseURL = u
 		grt.mirrorHost = strings.ToLower(u.Hostname())
-	}
-
-	if cfg.Mode == ModeProxy && cfg.ProxyURL != "" {
-		pu, err := url.Parse(cfg.ProxyURL)
-		if err != nil {
-			return nil, err
-		}
-		grt.proxyRT = &http.Transport{
-			Proxy: func(r *http.Request) (*url.URL, error) {
-				if IsGitHubHost(r.URL.Hostname()) {
-					return pu, nil
-				}
-				return nil, nil
-			},
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          16,
-			IdleConnTimeout:       60 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
 	}
 
 	return &http.Client{

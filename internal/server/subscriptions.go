@@ -16,7 +16,6 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/lonelyman0108/ferry/internal/auth"
-	"github.com/lonelyman0108/ferry/internal/secret"
 	"github.com/lonelyman0108/ferry/internal/source"
 	"github.com/lonelyman0108/ferry/internal/store"
 	"github.com/lonelyman0108/ferry/internal/sub"
@@ -28,20 +27,9 @@ const (
 	subscriptionHeader = "X-Ferry-Subscription"
 )
 
-func (s *Server) box() (*secret.Box, error) {
-	s.mu.RLock()
-	cfg := s.cfg
-	s.mu.RUnlock()
-	key, err := cfg.Key()
-	if err != nil {
-		return nil, err
-	}
-	return secret.New(key)
-}
-
 func idParam(r *http.Request) (uint, bool) {
 	id, err := strconv.ParseUint(chi.URLParam(r, "id"), 10, 64)
-	return uint(id), err == nil
+	return uint(id), err == nil && id > 0
 }
 
 // ---- 访问地址 ----
@@ -256,9 +244,9 @@ type transportView struct {
 
 // apply 检查输入并把它写进 m（不含令牌）。
 func (in subscriptionInput) apply(db *gorm.DB, m *store.Subscription) error {
-	name := strings.TrimSpace(in.Name)
-	if name == "" || len(name) > 64 {
-		return errors.New("名称不能为空，且不超过 64 个字节")
+	name, err := sub.NormalizeName(in.Name)
+	if err != nil {
+		return err
 	}
 	if !sub.ValidClient(in.Client) {
 		return fmt.Errorf("客户端仅允许为 %s", strings.Join(sub.Clients, "、"))
@@ -381,6 +369,11 @@ func (s *Server) viewSubscription(r *http.Request, m store.Subscription, all []s
 	if err := s.store().DB.WithContext(r.Context()).First(&e, m.EndpointID).Error; err != nil {
 		return v, err
 	}
+	v.Links.ScriptURL = sub.ScriptURL(e.BaseURL, m.ScriptURL)
+	// 只读 API 令牌禁止读取包含明文订阅令牌的安装与订阅链接。
+	if identityFrom(r.Context()).TokenID != 0 {
+		return v, nil
+	}
 	b, err := s.box()
 	if err != nil {
 		return v, err
@@ -390,7 +383,6 @@ func (s *Server) viewSubscription(r *http.Request, m store.Subscription, all []s
 		return v, fmt.Errorf("解密订阅令牌：%w", err)
 	}
 	v.Links.SubscriptionURL = sub.SubscriptionURL(e.BaseURL, string(token), m.Client)
-	v.Links.ScriptURL = sub.ScriptURL(e.BaseURL, m.ScriptURL)
 	v.Links.InstallURL, err = sub.InstallURL(m.Client, "Ferry "+m.Name, v.Links.SubscriptionURL)
 	return v, err
 }
@@ -569,7 +561,27 @@ func (s *Server) handleDeleteSubscription(w http.ResponseWriter, r *http.Request
 		s.writeFindError(w, r, err, "订阅不存在")
 		return
 	}
-	if err := db.Delete(&m).Error; err != nil {
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var openBatchIDs []uint
+		if err := tx.Model(&store.Batch{}).
+			Where("subscription_id = ? AND status IN ?", m.ID, []string{store.BatchCollecting, store.BatchProcessing}).
+			Pluck("id", &openBatchIDs).Error; err != nil {
+			return err
+		}
+		if len(openBatchIDs) > 0 {
+			if err := tx.Where("batch_id IN ?", openBatchIDs).Delete(&store.Version{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("id IN ?", openBatchIDs).Delete(&store.Batch{}).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Where("subscription_id = ?", m.ID).Delete(&store.TransportNonce{}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&m).Error
+	})
+	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}

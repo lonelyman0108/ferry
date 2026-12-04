@@ -54,6 +54,9 @@ const RULES = {
 };
 
 const BASE = 'http://192.168.1.10:8080';
+const FALLBACK = 'https://ferry.example.com';
+const PLAIN_SCOPE = load().storageScope({ base: BASE, token: 'fs_tok' });
+const scopedPlain = (suffix) => `ferry.${PLAIN_SCOPE}.${suffix}`;
 const SIGN = {
   method: 'POST',
   url: 'https://cn-cbu-gateway.ninebot.com/portal/api/user-sign/v2/sign',
@@ -66,6 +69,10 @@ function fakeServer(opts = {}) {
   const calls = [];
   function handle(req) {
     calls.push(req);
+    if (opts.onRequest) {
+      const custom = opts.onRequest(req);
+      if (custom) return custom;
+    }
     if (opts.down && req.url.startsWith(BASE)) return { error: 'connection refused' };
     if (opts.hang) return { hang: true };
     if (req.headers['X-Ferry-Subscription'] !== 'fs_tok') return { status: 401, headers: {}, body: '{}' };
@@ -181,12 +188,12 @@ test('平台连不上、也没有规则缓存时直接放行', async () => {
 });
 
 test('有规则缓存但回传失败时放行，并在手机上提示失败', async () => {
-  const store = new Map([['ferry.rules', JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })]]);
+  const store = new Map([[scopedPlain('rules'), JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })]]);
   const c = makeClient('surge', fakeServer({ down: true }), store, { ...SIGN });
   assertDoneOnce(await runScript(c));
   assert.equal(c.notes.length, 1);
   assert.equal(c.notes[0][1], '回传失败');
-  assert.ok(!store.has('ferry.last.ninebot'), '失败时不记录，下次还会重试');
+  assert.ok(!store.has(scopedPlain('last.ninebot')), '失败时不记录，下次还会重试');
 });
 
 test('主地址连不上时改用备用地址', async () => {
@@ -225,9 +232,9 @@ test('规则缓存过期后带 ETag 重新拉取，304 时沿用缓存', async (
   const server = fakeServer();
   const store = new Map();
   await runScript(makeClient('surge', server, store, { method: 'GET', url: 'https://www.apple.com/', headers: {} }));
-  const cached = JSON.parse(store.get('ferry.rules'));
+  const cached = JSON.parse(store.get(scopedPlain('rules')));
   cached.fetchedAt = 0;
-  store.set('ferry.rules', JSON.stringify(cached));
+  store.set(scopedPlain('rules'), JSON.stringify(cached));
   const c = makeClient('surge', server, store, { ...SIGN });
   assertDoneOnce(await runScript(c));
   const ruleCalls = server.calls.filter((x) => x.url.endsWith('/rules'));
@@ -294,6 +301,9 @@ test('base64url 解码：与 Node 一致，非规范写法拒绝', () => {
 
 const KID = 'abcdefghijklmnop';
 const KEY = Buffer.alloc(32, 7).toString('base64url');
+const SEALED_SCOPE = load().storageScope({ base: BASE, kid: KID });
+const scopedSealed = (suffix) => `ferry.${SEALED_SCOPE}.${suffix}`;
+const SEALED_FP = load().fnv1a(`${KID}:${KEY}`);
 
 // sealedServer 模拟平台的加密入口：用同一套加解密函数解开请求、检查重放、按 op 回复。
 // opts.mode 可以是 'gone'（订阅已切回明文）、'clock'（时间超窗）、'garbage'（回复解不开）、'wrongRe'（回复对应别的请求）。
@@ -349,7 +359,8 @@ for (const kind of ['surge', 'loon', 'stash', 'egern']) {
     for (const o of server.opened) assert.equal(o.length % 256, 0, '请求明文应补齐到 256 的整数倍');
     assert.equal(server.opened[2].msg.body.fields.device_id, 'DEV-001');
     assert.deepEqual(c1.notes.map((n) => n[1]), ['传输已加密', '收到 2 个新值']);
-    assert.equal(store.get('ferry.sealed'), '1');
+    assert.equal(store.get(scopedSealed('sealed')), '1');
+    assert.equal(store.get('ferry.sealed'), undefined, '新版本不应再写入全局未隔离键');
 
     const c2 = makeClient(kind, server, store, { ...SIGN }, sealedArgs());
     assertDoneOnce(await runScript(c2));
@@ -361,23 +372,25 @@ test('加密通道：规则缓存过期后带 ETag 拉取，304 时沿用缓存'
   const server = sealedServer();
   const store = new Map();
   await runScript(makeClient('surge', server, store, { method: 'GET', url: 'https://www.apple.com/', headers: {} }, sealedArgs()));
-  const cached = JSON.parse(store.get('ferry.rules'));
+  const cached = JSON.parse(store.get(scopedSealed('rules')));
   cached.fetchedAt = 0;
-  store.set('ferry.rules', JSON.stringify(cached));
+  store.set(scopedSealed('rules'), JSON.stringify(cached));
   assertDoneOnce(await runScript(makeClient('surge', server, store, { ...SIGN }, sealedArgs())));
   assert.deepEqual(server.ops(), ['ping', 'rules', 'rules', 'sync']);
   assert.equal(server.opened[2].msg.etag, '"e1"');
 });
 
-test('加密通道：密钥填错时提示一次，不重复提示回传失败', async () => {
+test('加密通道：密钥填错时 ping 失败即中止，不继续发 rules/sync 且不重复提示', async () => {
   const server = sealedServer({ key: Buffer.alloc(32, 9).toString('base64url') });
-  const store = new Map([['ferry.rules', JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })]]);
+  const store = new Map([[scopedSealed('rules'), JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })]]);
   const c1 = makeClient('surge', server, store, { ...SIGN }, sealedArgs());
   assertDoneOnce(await runScript(c1));
+  assert.equal(server.calls.length, 1, 'ping 401 后不应再发起无意义的 rules/sync 请求');
   assert.deepEqual(c1.notes.map((n) => n[1]), ['传输密钥错误']);
-  assert.ok(!store.has('ferry.last.ninebot'));
+  assert.ok(!store.has(scopedSealed('last.ninebot')));
   const c2 = makeClient('surge', server, store, { ...SIGN }, sealedArgs());
   assertDoneOnce(await runScript(c2));
+  assert.equal(server.calls.length, 2);
   assert.equal(c2.notes.length, 0, '一小时内不重复提示');
 });
 
@@ -389,6 +402,7 @@ test('加密通道：没填密钥（含未替换的占位符和默认占位值�
     assertDoneOnce(await runScript(c));
     assert.equal(server.calls.length, 0, key);
     assert.deepEqual(c.notes.map((n) => n[1]), ['尚未填写传输密钥'], key);
+    assert.equal(store.get(scopedSealed('sealed')), undefined, key);
     assert.equal(store.get('ferry.sealed'), undefined, key);
   }
 });
@@ -405,36 +419,57 @@ test('加密通道：走过加密后，参数被改成明文也不发明文', as
   assert.deepEqual(c.notes.map((n) => n[1]), ['尚未填写传输密钥']);
 });
 
-test('加密通道：回复解不开或对应别的请求时按失败处理', async () => {
+test('加密通道：回复解不开或对应别的请求时按失败处理，且 ping 失败不再发 sync', async () => {
   for (const mode of ['garbage', 'wrongRe']) {
-    const store = new Map([
-      ['ferry.rules', JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })],
-      ['ferry.keyfp', 'x'],
+    // 场景一：首次 ping 即收到损坏回复，应中止且不发后续 sync。
+    const s1 = sealedServer({ mode });
+    const store1 = new Map([
+      [scopedSealed('rules'), JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })],
+      [scopedSealed('keyfp'), 'x'],
     ]);
-    const c = makeClient('surge', sealedServer({ mode }), store, { ...SIGN }, sealedArgs());
-    assertDoneOnce(await runScript(c));
-    assert.deepEqual(c.notes.map((n) => n[1]), ['加密连接失败', '回传失败'], mode);
-    assert.ok(c.notes[1][2].startsWith('响应校验失败'), mode);
-    assert.ok(!store.has('ferry.last.ninebot'), mode);
+    const c1 = makeClient('surge', s1, store1, { ...SIGN }, sealedArgs());
+    assertDoneOnce(await runScript(c1));
+    assert.equal(s1.calls.length, 1, `${mode}: ping 失败后不应继续发起 sync`);
+    assert.deepEqual(c1.notes.map((n) => n[1]), ['加密连接失败'], mode);
+    assert.ok(c1.notes[0][2].startsWith('响应校验失败'), mode);
+    assert.ok(!store1.has(scopedSealed('last.ninebot')), mode);
+
+    // 场景二：keyfp 已匹配（跳过 ping），sync 收到损坏回复时提示回传失败。
+    const s2 = sealedServer({ mode });
+    const store2 = new Map([
+      [scopedSealed('rules'), JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })],
+      [scopedSealed('keyfp'), SEALED_FP],
+    ]);
+    const c2 = makeClient('surge', s2, store2, { ...SIGN }, sealedArgs());
+    assertDoneOnce(await runScript(c2));
+    assert.equal(s2.calls.length, 1, mode);
+    assert.deepEqual(c2.notes.map((n) => n[1]), ['回传失败'], mode);
+    assert.ok(c2.notes[0][2].startsWith('响应校验失败'), mode);
+    assert.ok(!store2.has(scopedSealed('last.ninebot')), mode);
   }
 });
 
-test('加密通道：订阅切回明文（410）时清掉本地记录并提示重装', async () => {
+test('加密通道：订阅切回明文（410）时清掉本地与旧版记录并提示重装，不再发后续请求', async () => {
   const store = new Map([['ferry.sealed', '1'], ['ferry.keyfp', 'x']]);
-  const c = makeClient('surge', sealedServer({ mode: 'gone' }), store, { ...SIGN }, sealedArgs());
+  const srv = sealedServer({ mode: 'gone' });
+  const c = makeClient('surge', srv, store, { ...SIGN }, sealedArgs());
   assertDoneOnce(await runScript(c));
+  assert.equal(srv.calls.length, 1, 'ping 410 后应立即中止');
   assert.ok(c.notes.some((n) => n[1] === '订阅已切换为明文传输'));
-  assert.equal(store.get('ferry.sealed'), '', '本地“走过加密”的记录应清掉');
+  assert.equal(store.get(scopedSealed('sealed')), '', '隔离命名空间的加密记录应清掉');
+  assert.equal(store.get('ferry.sealed'), '', '旧版全局加密记录也应清掉');
   // 重新安装成明文模块后（参数里有令牌、没有密钥），同一台手机能正常走明文。
   const plain = fakeServer();
   assertDoneOnce(await runScript(makeClient('surge', plain, store, { ...SIGN })));
   assert.equal(plain.syncs().length, 1);
 });
 
-test('加密通道：时间超窗时提示校时', async () => {
-  const store = new Map([['ferry.rules', JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })]]);
-  const c = makeClient('surge', sealedServer({ mode: 'clock' }), store, { ...SIGN }, sealedArgs());
+test('加密通道：时间超窗时提示校时并中止后续请求', async () => {
+  const srv = sealedServer({ mode: 'clock' });
+  const store = new Map([[scopedSealed('rules'), JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })]]);
+  const c = makeClient('surge', srv, store, { ...SIGN }, sealedArgs());
   assertDoneOnce(await runScript(c));
+  assert.equal(srv.calls.length, 1, 'ping 409 后不应再发 sync');
   assert.deepEqual(c.notes.map((n) => n[1]), ['设备时间不准确']);
 });
 
@@ -489,7 +524,7 @@ test('多匹配规则：新字段不被其他字段的最短间隔拦截，重�
   assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...STATUS }), () => now)));
   assert.equal(server.syncs().length, 1);
   assert.deepEqual(JSON.parse(server.syncs()[0].body).fields, { authorization: 'eyJhbGciOiJIUzI1NiJ9.e30.sig' });
-  const rawFirst = store.get('ferry.last.ninebot');
+  const rawFirst = store.get(scopedPlain('last.ninebot'));
   assert.ok(rawFirst && !rawFirst.includes('eyJhbGciOiJIUzI1NiJ9'), '本地去重记录不能存原文');
   const savedFirst = JSON.parse(rawFirst);
   assert.equal(savedFirst.fields.authorization.at, now);
@@ -503,7 +538,7 @@ test('多匹配规则：新字段不被其他字段的最短间隔拦截，重�
     authorization: 'eyJhbGciOiJIUzI1NiJ9.e30.sig',
     device_id: 'DEV-001',
   });
-  const rawSecond = store.get('ferry.last.ninebot');
+  const rawSecond = store.get(scopedPlain('last.ninebot'));
   assert.ok(!rawSecond.includes('DEV-001') && !rawSecond.includes('eyJhbGciOiJIUzI1NiJ9'), '本地去重记录不能存原文');
   const savedSecond = JSON.parse(rawSecond);
   assert.equal(savedSecond.fields.authorization.at, 1700000000000, '未变化字段的冷却起点不应被其他字段重置');
@@ -547,7 +582,7 @@ test('同字段间隔内变化仍按该字段自身冷却时间限流，且不�
   assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, rotatedStatus), () => now)));
   assert.equal(server.syncs().length, 3);
   assert.deepEqual(JSON.parse(server.syncs()[2].body).fields, { authorization: 'eyJhbGciOiJIUzI1NiJ9.next.sig' });
-  const afterAuth = JSON.parse(store.get('ferry.last.ninebot'));
+  const afterAuth = JSON.parse(store.get(scopedPlain('last.ninebot')));
   assert.ok(afterAuth.fields.device_id, '只回传部分字段时应保留同来源其他字段的记录');
 
   // 61 秒时带上已更新的 authorization 和未变化的 device_id，应去重。
@@ -630,7 +665,7 @@ test('旧版来源级去重记录与异常存储数据兼容迁移且不抛错',
     const store = new Map([['ferry.last.ninebot', legacy]]);
     assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }), () => now)));
     assert.equal(server.syncs().length, 1, legacy);
-    const migrated = JSON.parse(store.get('ferry.last.ninebot'));
+    const migrated = JSON.parse(store.get(scopedPlain('last.ninebot')));
     assert.equal(typeof migrated.fields.authorization.hash, 'string', legacy);
     assert.equal(migrated.fields.authorization.at, now, legacy);
     assert.equal(migrated.fields.device_id.at, now, legacy);
@@ -640,4 +675,212 @@ test('旧版来源级去重记录与异常存储数据兼容迁移且不抛错',
     assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }), () => now)));
     assert.equal(server.syncs().length, 1, legacy);
   }
+});
+
+// ---------- 命名空间隔离、熔断故障转移、降级提示与 JSON 安全扫描 ----------
+
+test('多订阅共享持久化存储时按命名空间隔离，互不覆盖状态', async () => {
+  const store = new Map();
+  const serverSealed = sealedServer();
+  assertDoneOnce(await runScript(makeClient('surge', serverSealed, store, { ...SIGN }, sealedArgs())));
+  assert.equal(serverSealed.ops().length, 3);
+
+  // 同设备另装一份明文订阅（不同 token），不应受加密订阅的 sealed 标记或去重记录影响。
+  const serverPlain = fakeServer();
+  assertDoneOnce(await runScript(makeClient('surge', serverPlain, store, { ...SIGN })));
+  assert.equal(serverPlain.syncs().length, 1, '另一份明文订阅应独立完成首次回传');
+  assert.ok(store.has(scopedSealed('rules')) && store.has(scopedPlain('rules')));
+  assert.notEqual(scopedSealed('rules'), scopedPlain('rules'));
+  assert.ok(store.has(scopedSealed('last.ninebot')) && store.has(scopedPlain('last.ninebot')));
+});
+
+test('旧版全局键升级兼容回退：未写隔离键时继承去重记录与密钥指纹', async () => {
+  const f = load();
+  const now = 1700000000000;
+  // 旧版 ferry.last.ninebot 已记录相同字段哈希，升级后首次命中不应重复回传。
+  const server = fakeServer();
+  const store = new Map([
+    [
+      'ferry.last.ninebot',
+      JSON.stringify({
+        fields: {
+          authorization: { hash: f.fnv1a('eyJhbGciOiJIUzI1NiJ9.e30.sig'), at: now - 1000 },
+          device_id: { hash: f.fnv1a('DEV-001'), at: now - 1000 },
+        },
+      }),
+    ],
+  ]);
+  assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }), () => now)));
+  assert.equal(server.syncs().length, 0, '回退读取旧版去重记录后不应重复回传');
+
+  // 旧版 ferry.keyfp 匹配当前密钥指纹时，升级后应跳过 ping 并写入隔离 keyfp。
+  const srvSealed = sealedServer();
+  const storeSealed = new Map([['ferry.sealed', '1'], ['ferry.keyfp', SEALED_FP]]);
+  assertDoneOnce(await runScript(makeClient('surge', srvSealed, storeSealed, { ...SIGN }, sealedArgs())));
+  assert.deepEqual(srvSealed.ops(), ['rules', 'sync'], '旧版指纹已匹配时不应重复 ping');
+  assert.equal(storeSealed.get(scopedSealed('keyfp')), SEALED_FP);
+});
+
+test('加密降级或缺少密钥编号时弹出限频可见通知，不静默放行', async () => {
+  let now = 1700000000000;
+  const plain = fakeServer();
+  // 旧版已记过 ferry.sealed = 1，但参数被篡改为明文（无 kid、无 key）。
+  const store = new Map([['ferry.sealed', '1']]);
+  const c1 = withClock(makeClient('surge', plain, store, { ...SIGN }), () => now);
+  assertDoneOnce(await runScript(c1));
+  assert.equal(plain.calls.length, 0, '不得退回明文发请求');
+  assert.equal(c1.notes.length, 1);
+  assert.equal(c1.notes[0][1], '传输加密未配置密钥');
+  assert.ok(c1.notes[0][2].includes('管理界面'), '通知应引导核对设置或重新安装订阅');
+
+  // 1 小时内不重复弹出。
+  now += 60 * 1000;
+  const c2 = withClock(makeClient('surge', plain, store, { ...SIGN }), () => now);
+  assertDoneOnce(await runScript(c2));
+  assert.equal(c2.notes.length, 0);
+
+  // 超过 1 小时再次提示。
+  now += 60 * 60 * 1000;
+  const c3 = withClock(makeClient('surge', plain, store, { ...SIGN }), () => now);
+  assertDoneOnce(await runScript(c3));
+  assert.equal(c3.notes.length, 1);
+  assert.equal(c3.notes[0][1], '传输加密未配置密钥');
+});
+
+test('加密通道：ping 网络失败时立即中止，不发 rules/sync', async () => {
+  const srv = {
+    calls: [],
+    handle(req) {
+      this.calls.push(req);
+      return { error: 'network unreachable' };
+    },
+  };
+  const store = new Map([[scopedSealed('rules'), JSON.stringify({ etag: '"e1"', fetchedAt: Date.now(), rules: RULES })]]);
+  const c = makeClient('surge', srv, store, { ...SIGN }, sealedArgs());
+  assertDoneOnce(await runScript(c));
+  assert.equal(srv.calls.length, 1, 'ping 网络失败后应直接中止');
+  assert.deepEqual(c.notes.map((n) => n[1]), ['加密连接失败']);
+});
+
+test('所有通知模式（always / changed / first）回传失败均限频弹出可见通知', async () => {
+  for (const mode of ['always', 'changed', 'first']) {
+    let now = 1700000000000;
+    const customRules = {
+      sources: [{ ...RULES.sources[0], notify: mode }],
+    };
+    const store = new Map([[scopedPlain('rules'), JSON.stringify({ etag: '"e1"', fetchedAt: now, rules: customRules })]]);
+    const down = fakeServer({ down: true, rules: customRules });
+
+    const c1 = withClock(makeClient('surge', down, store, { ...SIGN }), () => now);
+    assertDoneOnce(await runScript(c1));
+    assert.equal(c1.notes.length, 1, `${mode}: 首次失败必须通知`);
+    assert.equal(c1.notes[0][1], '回传失败', mode);
+    assert.ok(!c1.notes[0][2].includes('DEV-001'), `${mode}: 通知不能泄露字段值`);
+
+    // 1 分钟后再次失败应限频。
+    now += 60 * 1000;
+    const c2 = withClock(makeClient('surge', down, store, { ...SIGN }), () => now);
+    assertDoneOnce(await runScript(c2));
+    assert.equal(c2.notes.length, 0, `${mode}: 限频窗口内不应刷屏`);
+
+    // 恢复成功后再次失败应立即重新提示。
+    now += 60 * 1000;
+    const up = fakeServer({ rules: customRules });
+    assertDoneOnce(await runScript(withClock(makeClient('surge', up, store, { ...SIGN }), () => now)));
+    assert.equal(up.syncs().length, 1, mode);
+
+    now += 120 * 1000;
+    const changedSign = { ...SIGN, body: '{"deviceId":"DEV-002"}' };
+    const c3 = withClock(makeClient('surge', down, store, changedSign), () => now);
+    assertDoneOnce(await runScript(c3));
+    assert.equal(c3.notes.length, 1, `${mode}: 成功后再次失败应恢复提示`);
+    assert.equal(c3.notes[0][1], '回传失败', mode);
+  }
+});
+
+test('主地址 502/503/504 触发备用地址 5 分钟熔断；备用失败时清除熔断回退主地址', async () => {
+  const args = `base=${encodeURIComponent(BASE)}&fallback=${encodeURIComponent(FALLBACK)}&token=fs_tok`;
+  for (const status of [502, 503, 504]) {
+    let now = 1700000000000;
+    let primaryState = status;
+    let fallbackState = 200;
+    const store = new Map();
+    const server = fakeServer({
+      onRequest(req) {
+        if (req.url.startsWith(BASE) && primaryState !== 200) {
+          return primaryState === 'err' ? { error: 'connection refused' } : { status: primaryState, headers: {}, body: 'bad gateway' };
+        }
+        if (req.url.startsWith(FALLBACK) && fallbackState !== 200) {
+          return fallbackState === 'err' ? { error: 'fallback down' } : { status: fallbackState, headers: {}, body: 'unavailable' };
+        }
+        return null;
+      },
+    });
+
+    // 第一次请求：rules 在主地址遇到 502/503/504，切到备用地址成功并写入 5 分钟熔断，紧接着 sync 直接走备用。
+    assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, { ...SIGN }, args), () => now)));
+    const firstPrimaryCalls = server.calls.filter((x) => x.url.startsWith(BASE)).length;
+    const firstFallbackCalls = server.calls.filter((x) => x.url.startsWith(FALLBACK)).length;
+    assert.equal(firstPrimaryCalls, 1, `HTTP ${status}: 仅首次探测主地址，后续 sync 走熔断备用`);
+    assert.equal(firstFallbackCalls, 2, `HTTP ${status}: rules 与 sync 均由备用地址完成`);
+    const fbUntil = Number(store.get(scopedPlain('fb_until')));
+    assert.equal(fbUntil, now + 5 * 60 * 1000, `HTTP ${status}: 应记录 5 分钟熔断截止时间`);
+
+    // 2 分钟后（熔断期内）再次变化回传：直接走备用地址，不请求主地址。
+    now += 2 * 60 * 1000;
+    const prevPrimaryCount = server.calls.filter((x) => x.url.startsWith(BASE)).length;
+    const signNext = { ...SIGN, body: '{"deviceId":"DEV-002"}' };
+    assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, signNext, args), () => now)));
+    assert.equal(server.calls.filter((x) => x.url.startsWith(BASE)).length, prevPrimaryCount, `HTTP ${status}: 熔断期内不应阻塞在主地址`);
+
+    // 熔断期内备用地址故障、主地址已恢复：应清除熔断并回退主地址成功。
+    now += 60 * 1000;
+    primaryState = 200;
+    fallbackState = 503;
+    const signBack = { ...SIGN, body: '{"deviceId":"DEV-003"}' };
+    assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, signBack, args), () => now)));
+    assert.equal(store.get(scopedPlain('fb_until')), '', `HTTP ${status}: 备用失败后应清除熔断`);
+    assert.ok(server.syncs().at(-1).url.startsWith(BASE), `HTTP ${status}: 应回退到主地址成功`);
+
+    // 再次进入熔断并等 5 分钟过期后，恢复优先尝试主地址。
+    now += 60 * 1000;
+    primaryState = 'err';
+    fallbackState = 200;
+    const signTrip = { ...SIGN, body: '{"deviceId":"DEV-004"}' };
+    assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, signTrip, args), () => now)));
+    assert.equal(Number(store.get(scopedPlain('fb_until'))), now + 5 * 60 * 1000);
+
+    now += 5 * 60 * 1000 + 1;
+    primaryState = 200;
+    const signAfterExpire = { ...SIGN, body: '{"deviceId":"DEV-005"}' };
+    assertDoneOnce(await runScript(withClock(makeClient('surge', server, store, signAfterExpire, args), () => now)));
+    assert.ok(server.syncs().at(-1).url.startsWith(BASE), `HTTP ${status}: 熔断过期后应恢复走主地址`);
+  }
+});
+
+test('scanJSON：大体积 JSON 线性扫描性能与 __proto__ 原型安全', () => {
+  const f = load();
+
+  // 原型污染防护：__proto__ 键不得污染 Object.prototype，且不暴露继承属性。
+  const malicious = '{"__proto__":{"polluted":"yes"},"constructor":{"prototype":{"polluted":"yes"}},"safe":"ok"}';
+  const reqProto = { method: 'POST', url: 'https://a.example.com/', headers: {}, body: malicious };
+  assert.equal(f.extractField({ in: 'body_json', path: 'safe' }, reqProto), 'ok');
+  assert.equal(f.extractField({ in: 'body_json', path: '__proto__.polluted' }, reqProto), 'yes');
+  assert.equal(f.extractField({ in: 'body_json', path: 'toString' }, reqProto), undefined);
+  assert.equal(({}).polluted, undefined, 'Object.prototype 不得被污染');
+  assert.equal(Object.prototype.polluted, undefined, 'Object.prototype 不得被污染');
+
+  // 大体积 JSON（约 350 KB、数千字段 + 转义字符 + 超大整数）：O(N) 游标扫描应迅速完成且取值精确。
+  const items = [];
+  for (let i = 0; i < 4000; i++) {
+    items.push(`{"k":"val_\\"${i}\\"_padding_text_0123456789abcdef","n":${i},"ok":true,"nil":null}`);
+  }
+  const bigBody = `{"list":[${items.join(',')}],"tail":{"snowflake":9007199254740993123,"token":"final_tok"}}`;
+  assert.ok(bigBody.length > 300 * 1024);
+  const start = Date.now();
+  const reqBig = { method: 'POST', url: 'https://a.example.com/', headers: {}, body: bigBody };
+  assert.equal(f.extractField({ in: 'body_json', path: 'tail.snowflake' }, reqBig), '9007199254740993123');
+  assert.equal(f.extractField({ in: 'body_json', path: 'tail.token' }, reqBig), 'final_tok');
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 1000, `大体积 JSON 扫描耗时过长：${elapsed}ms`);
 });

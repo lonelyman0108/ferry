@@ -5,14 +5,18 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -118,9 +122,24 @@ func render(text string, values map[string]string) (string, error) {
 }
 
 // Run 用 values 渲染请求并发出，按 Expect 判定。client 为 nil 时用默认客户端。
+// 禁止跨主机重定向或从 HTTPS 降级到 HTTP，防止自定义认证请求头在 3xx 跳转时泄露到其他域名。
 func Run(ctx context.Context, client *http.Client, s Spec, values map[string]string) Result {
-	if client == nil {
-		client = http.DefaultClient
+	var httpClient http.Client
+	if client != nil {
+		httpClient = *client
+	}
+	prevCheck := httpClient.CheckRedirect
+	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && !sameOriginHost(via[0].URL, req.URL) {
+			return http.ErrUseLastResponse
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("重定向次数过多")
+		}
+		return nil
 	}
 	timeout := defaultTimeout
 	if s.Timeout > 0 {
@@ -159,7 +178,7 @@ func Run(ctx context.Context, client *http.Client, s Spec, values map[string]str
 			req.Header.Set(k, hv)
 		}
 	}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		// 不带出完整地址：探测 URL 是渲染出来的，里面可能有登录态。
 		var ue *url.Error
@@ -181,8 +200,7 @@ func Run(ctx context.Context, client *http.Client, s Spec, values map[string]str
 		hs[strings.ToLower(k)] = resp.Header.Get(k)
 	}
 	env["headers"], env["body"] = hs, string(data)
-	var parsed any
-	if json.Unmarshal(data, &parsed) == nil {
+	if parsed, err := decodeJSONPreservingIntegers(data); err == nil {
 		env["json"] = parsed
 	}
 
@@ -203,7 +221,7 @@ func Run(ctx context.Context, client *http.Client, s Spec, values map[string]str
 		if err == nil {
 			var v any
 			if v, err = vm.Run(prog, env); err == nil && v != nil {
-				res.Identity = strings.TrimSpace(fmt.Sprint(v))
+				res.Identity = formatIdentityValue(v)
 			}
 		}
 		if err != nil {
@@ -211,4 +229,99 @@ func Run(ctx context.Context, client *http.Client, s Spec, values map[string]str
 		}
 	}
 	return res
+}
+
+func sameOriginHost(initial, target *url.URL) bool {
+	if initial == nil || target == nil {
+		return false
+	}
+	scheme := strings.ToLower(target.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if strings.EqualFold(initial.Scheme, "https") && scheme != "https" {
+		return false
+	}
+	return normalizedHostPort(initial) == normalizedHostPort(target)
+}
+
+func normalizedHostPort(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func decodeJSONPreservingIntegers(data []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("JSON 末尾存在多余内容")
+	}
+	return normalizeJSONNumbers(parsed), nil
+}
+
+func normalizeJSONNumbers(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return i
+			}
+			if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return u
+			}
+			return x
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return f
+		}
+		return x
+	case map[string]any:
+		for k, val := range x {
+			x[k] = normalizeJSONNumbers(val)
+		}
+		return x
+	case []any:
+		for i, val := range x {
+			x[i] = normalizeJSONNumbers(val)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func formatIdentityValue(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case json.Number:
+		return strings.TrimSpace(x.String())
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= -1e15 && x <= 1e15 {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	default:
+		return strings.TrimSpace(fmt.Sprint(v))
+	}
 }

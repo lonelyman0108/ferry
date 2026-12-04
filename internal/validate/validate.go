@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -52,7 +53,8 @@ func Check(f source.FieldDoc, value string, now time.Time) Result {
 	}
 	switch f.Type {
 	case source.TypeNumber:
-		if _, err := strconv.ParseFloat(value, 64); err != nil {
+		v, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return Result{Err: errors.New("不是数字")}
 		}
 	case source.TypeBool:

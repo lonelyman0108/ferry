@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"text/template"
 )
@@ -114,7 +115,44 @@ func (w *webhook) send(ctx context.Context, p Push) error {
 
 func (w *webhook) Upsert(ctx context.Context, p Push) error { return w.send(ctx, p) }
 
-// Test 发一个不含任何值的测试推送。
+var (
+	varMapDotRe   = regexp.MustCompile(`\.VarMap\.([A-Za-z_][A-Za-z0-9_]*)`)
+	varMapIndexRe = regexp.MustCompile(`\bindex\s+\.VarMap\s+(?:"([^"]+)"|` + "`([^`]+)`" + `)`)
+)
+
+func extractVarMapKeys(body string) []string {
+	if body == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, m := range varMapDotRe.FindAllStringSubmatch(body, -1) {
+		add(m[1])
+	}
+	for _, m := range varMapIndexRe.FindAllStringSubmatch(body, -1) {
+		if m[1] != "" {
+			add(m[1])
+		} else {
+			add(m[2])
+		}
+	}
+	return out
+}
+
+// Test 发一个不含任何真实值的测试推送，自动为自定义模板中引用的 VarMap 键注入测试占位值。
 func (w *webhook) Test(ctx context.Context) error {
-	return w.send(ctx, Push{SourceKey: "ferry-test", SourceName: "Ferry 测试", Vars: []Var{{Name: "FERRY_TEST", Value: "test", Remarks: "ferry:test"}}})
+	vars := []Var{{Name: "FERRY_TEST", Value: "test", Remarks: "ferry:test"}}
+	for _, name := range extractVarMapKeys(w.cfg.Body) {
+		if name == "FERRY_TEST" {
+			continue
+		}
+		vars = append(vars, Var{Name: name, Value: "test", Remarks: "ferry:test"})
+	}
+	return w.send(ctx, Push{SourceKey: "ferry-test", SourceName: "Ferry 测试", Vars: vars})
 }

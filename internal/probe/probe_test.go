@@ -52,3 +52,78 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestRunBlocksCrossHostRedirect(t *testing.T) {
+	leaked := false
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked = true
+		_, _ = w.Write([]byte(`{"code":0}`))
+	}))
+	defer evil.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cross":
+			http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
+		case "/same":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"userId":42}}`))
+		}
+	}))
+	defer origin.Close()
+
+	specCross := Spec{
+		URL:     origin.URL + "/cross",
+		Headers: map[string]string{"Authorization": "{{.token}}"},
+		Expect:  "status == 200 && json.code == 0",
+	}
+	res := Run(context.Background(), nil, specCross, map[string]string{"token": "secret-token"})
+	if leaked {
+		t.Fatal("跨主机重定向不得跟随，认证请求头已泄露到第三方服务")
+	}
+	if res.Err != nil || res.OK || !strings.Contains(res.Detail, "302") {
+		t.Errorf("跨主机 302 应停在原响应并返回未通过：%+v", res)
+	}
+
+	specSame := Spec{
+		URL:      origin.URL + "/same",
+		Headers:  map[string]string{"Authorization": "{{.token}}"},
+		Expect:   "status == 200 && json.code == 0",
+		Identity: "json.data.userId",
+	}
+	res = Run(context.Background(), nil, specSame, map[string]string{"token": "secret-token"})
+	if res.Err != nil || !res.OK || res.Identity != "42" {
+		t.Errorf("同主机重定向应正常跟随：%+v", res)
+	}
+}
+
+func TestRunLargeAndSnowflakeIntegerIdentity(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/seven":
+			_, _ = w.Write([]byte(`{"code":0,"score":2.5,"data":{"userId":1234567}}`))
+		case "/snowflake":
+			_, _ = w.Write([]byte(`{"code":0,"score":9.5,"data":{"userId":123456789012345678}}`))
+		}
+	}))
+	defer ts.Close()
+
+	seven := Run(context.Background(), nil, Spec{
+		URL:      ts.URL + "/seven",
+		Expect:   "status == 200 && json.code == 0 && json.score > 1.5 && json.data.userId == 1234567",
+		Identity: "json.data.userId",
+	}, nil)
+	if seven.Err != nil || !seven.OK || seven.Identity != "1234567" {
+		t.Errorf("7 位整数身份提取不对：%+v", seven)
+	}
+
+	snow := Run(context.Background(), nil, Spec{
+		URL:      ts.URL + "/snowflake",
+		Expect:   "status == 200 && json.code == 0 && json.score > 5 && json.data.userId == 123456789012345678",
+		Identity: "json.data.userId",
+	}, nil)
+	if snow.Err != nil || !snow.OK || snow.Identity != "123456789012345678" {
+		t.Errorf("18 位雪花整数身份提取丢失精度或用了科学计数法：%+v", snow)
+	}
+}

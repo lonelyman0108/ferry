@@ -12,16 +12,15 @@
  * 只用 ES2015 语法，兼容各客户端较旧的 JS 引擎。
  */
 
-var RULES_KEY = 'ferry.rules';
-var LAST_KEY_PREFIX = 'ferry.last.';
+var LEGACY_LAST_KEY_PREFIX = 'ferry.last.';
 var RULES_TTL_MS = 10 * 60 * 1000;
+var FALLBACK_TTL_MS = 5 * 60 * 1000;
 var HTTP_TIMEOUT_MS = 3000;
 var SAFETY_TIMEOUT_MS = 8000;
-// SEALED_KEY 记着这台手机走过加密通道；KEY_FP_KEY 是上次连通时“编号 + 密钥”的指纹。
-var SEALED_KEY = 'ferry.sealed';
-var KEY_FP_KEY = 'ferry.keyfp';
-var NONCE_COUNTER_KEY = 'ferry.nonce';
-var WARN_KEY_PREFIX = 'ferry.warn.';
+// LEGACY_SEALED_KEY / LEGACY_KEY_FP_KEY / LEGACY_NONCE_COUNTER_KEY 是未分命名空间的旧键名，仅用于升级兼容回退。
+var LEGACY_SEALED_KEY = 'ferry.sealed';
+var LEGACY_KEY_FP_KEY = 'ferry.keyfp';
+var LEGACY_NONCE_COUNTER_KEY = 'ferry.nonce';
 var WARN_INTERVAL_MS = 60 * 60 * 1000;
 
 // ---------- 环境适配 ----------
@@ -110,7 +109,7 @@ function decodeComponent(s) {
 
 // parseQuery 解析 a=1&b=2，语义同 Go 的 url.ParseQuery：+ 解码为空格，没有 = 时值为空串。
 function parseQuery(s) {
-  var out = {};
+  var out = Object.create(null);
   if (!s) return out;
   s.split('&').forEach(function (part) {
     if (!part) return;
@@ -191,93 +190,161 @@ function cookieValue(headers, name) {
   return undefined;
 }
 
-// 小型 JSON 扫描器：保留数字的原文（JSON.parse 会让超过 2^53 的整数丢精度），语义同 Go 的 json.Decoder + UseNumber。
+// 小型 JSON 扫描器：按游标单遍扫描，保留数字原文（JSON.parse 会让超过 2^53 的整数丢精度），
+// 对象容器使用 Object.create(null) 避免 __proto__ 污染原型，语义同 Go 的 json.Decoder + UseNumber。
 function scanJSON(text) {
+  var len = text.length;
   var i = 0;
   function ws() {
-    while (i < text.length && ' \t\r\n'.indexOf(text.charAt(i)) >= 0) i++;
+    while (i < len) {
+      var c = text.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 13 || c === 10) i++;
+      else break;
+    }
   }
   function fail() {
     throw new Error('bad json');
   }
+  function str() {
+    if (text.charCodeAt(i) !== 34) fail();
+    var start = i;
+    i++;
+    var hasEscape = false;
+    while (i < len) {
+      var c = text.charCodeAt(i);
+      if (c === 34) {
+        i++;
+        return hasEscape ? JSON.parse(text.slice(start, i)) : text.slice(start + 1, i - 1);
+      }
+      if (c === 92) {
+        hasEscape = true;
+        i += 2;
+        continue;
+      }
+      if (c < 32) fail();
+      i++;
+    }
+    fail();
+  }
+  function num() {
+    var start = i;
+    if (i < len && text.charCodeAt(i) === 45) i++;
+    if (i >= len) fail();
+    var c = text.charCodeAt(i);
+    if (c === 48) {
+      i++;
+      if (i < len) {
+        var next = text.charCodeAt(i);
+        if (next >= 48 && next <= 57) fail();
+      }
+    } else if (c >= 49 && c <= 57) {
+      i++;
+      while (i < len) {
+        c = text.charCodeAt(i);
+        if (c >= 48 && c <= 57) i++;
+        else break;
+      }
+    } else {
+      fail();
+    }
+    if (i < len && text.charCodeAt(i) === 46) {
+      i++;
+      var fracStart = i;
+      while (i < len) {
+        c = text.charCodeAt(i);
+        if (c >= 48 && c <= 57) i++;
+        else break;
+      }
+      if (i === fracStart) fail();
+    }
+    if (i < len) {
+      c = text.charCodeAt(i);
+      if (c === 101 || c === 69) {
+        i++;
+        if (i < len) {
+          c = text.charCodeAt(i);
+          if (c === 43 || c === 45) i++;
+        }
+        var expStart = i;
+        while (i < len) {
+          c = text.charCodeAt(i);
+          if (c >= 48 && c <= 57) i++;
+          else break;
+        }
+        if (i === expStart) fail();
+      }
+    }
+    return { t: 'n', v: text.slice(start, i) };
+  }
   function value() {
     ws();
-    var c = text.charAt(i);
-    if (c === '{') {
+    if (i >= len) fail();
+    var c = text.charCodeAt(i);
+    if (c === 123) {
       i++;
-      var obj = { t: 'o', v: {} };
+      var obj = { t: 'o', v: Object.create(null) };
       ws();
-      if (text.charAt(i) === '}') {
+      if (i < len && text.charCodeAt(i) === 125) {
         i++;
         return obj;
       }
       for (;;) {
         ws();
-        if (text.charAt(i) !== '"') fail();
+        if (i >= len || text.charCodeAt(i) !== 34) fail();
         var key = str();
         ws();
-        if (text.charAt(i) !== ':') fail();
+        if (i >= len || text.charCodeAt(i) !== 58) fail();
         i++;
         obj.v[key] = value();
         ws();
-        if (text.charAt(i) === ',') {
+        if (i < len && text.charCodeAt(i) === 44) {
           i++;
           continue;
         }
-        if (text.charAt(i) === '}') {
+        if (i < len && text.charCodeAt(i) === 125) {
           i++;
           return obj;
         }
         fail();
       }
     }
-    if (c === '[') {
+    if (c === 91) {
       i++;
       var arr = { t: 'a', v: [] };
       ws();
-      if (text.charAt(i) === ']') {
+      if (i < len && text.charCodeAt(i) === 93) {
         i++;
         return arr;
       }
       for (;;) {
         arr.v.push(value());
         ws();
-        if (text.charAt(i) === ',') {
+        if (i < len && text.charCodeAt(i) === 44) {
           i++;
           continue;
         }
-        if (text.charAt(i) === ']') {
+        if (i < len && text.charCodeAt(i) === 93) {
           i++;
           return arr;
         }
         fail();
       }
     }
-    if (c === '"') return { t: 's', v: str() };
-    var m = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i));
-    if (m && m[0]) {
-      i += m[0].length;
-      return { t: 'n', v: m[0] };
-    }
-    if (text.slice(i, i + 4) === 'true') {
+    if (c === 34) return { t: 's', v: str() };
+    if (c === 45 || (c >= 48 && c <= 57)) return num();
+    if (c === 116 && text.slice(i, i + 4) === 'true') {
       i += 4;
       return { t: 'b', v: 'true' };
     }
-    if (text.slice(i, i + 5) === 'false') {
+    if (c === 102 && text.slice(i, i + 5) === 'false') {
       i += 5;
       return { t: 'b', v: 'false' };
     }
-    if (text.slice(i, i + 4) === 'null') {
+    if (c === 110 && text.slice(i, i + 4) === 'null') {
       i += 4;
       return { t: 'z' };
     }
     fail();
-  }
-  function str() {
-    var m = /^"(?:[^"\\\u0000-\u001f]|\\.)*"/.exec(text.slice(i));
-    if (!m) fail();
-    i += m[0].length;
-    return JSON.parse(m[0]);
   }
   return value();
 }
@@ -938,6 +1005,33 @@ function openMessage(subkey, msg) {
   return { nonce: new Uint8Array(nonce), plaintext: text };
 }
 
+// storageScope 为每份订阅生成独立的短命名空间，避免同设备多份订阅互相覆盖缓存与状态。
+function storageScope(args) {
+  var base = String((args && args.base) || '');
+  var id = (args && args.kid) ? String(args.kid) : fnv1a(String((args && args.token) || ''));
+  return fnv1a(base + '|' + id);
+}
+
+function makeStoreKeys(args) {
+  var prefix = 'ferry.' + storageScope(args) + '.';
+  return {
+    rules: prefix + 'rules',
+    sealed: prefix + 'sealed',
+    keyfp: prefix + 'keyfp',
+    nonce: prefix + 'nonce',
+    lastPrefix: prefix + 'last.',
+    fbUntil: prefix + 'fb_until',
+    warnPrefix: prefix + 'warn.',
+  };
+}
+
+// readKey 优先读取按订阅隔离的键；尚未写入时回退读取旧版全局键，兼容已安装设备平滑升级。
+function readKey(env, scopedKey, legacyKey) {
+  var v = env.read(scopedKey);
+  if (v !== null && v !== undefined) return v;
+  return legacyKey ? env.read(legacyKey) : null;
+}
+
 // ---------- 主流程 ----------
 
 function run(g) {
@@ -961,16 +1055,18 @@ function run(g) {
     var env = makeEnv(g);
     var args = parseArgs(g);
     if (!args.base || typeof g.$request === 'undefined') return finish();
-    var channel = openChannel(g, env, args);
+    var storeKeys = makeStoreKeys(args);
+    var channel = openChannel(g, env, args, storeKeys);
     if (!channel) return finish();
     var req = { method: g.$request.method || 'GET', url: g.$request.url, headers: g.$request.headers || {}, body: g.$request.body };
 
-    channel.ready(function () {
-      loadRules(env, channel, function (rules) {
+    channel.ready(function (ok) {
+      if (!ok) return finish();
+      loadRules(env, channel, storeKeys, function (rules) {
         try {
           if (!rules) return finish();
           var hits = collect(rules, req);
-          sendAll(env, channel, hits, finish);
+          sendAll(env, channel, storeKeys, hits, finish);
         } catch (e) {
           finish();
         }
@@ -1002,25 +1098,48 @@ function withTimeout(g, env, opts, cb) {
   });
 }
 
-// requestWithFallback 先用主地址，网络失败时再试备用地址。
-function requestWithFallback(g, env, args, path, opts, cb) {
-  var bases = [args.base];
-  if (args.fallback) bases.push(args.fallback);
-  var i = 0;
-  function next() {
-    var o = {};
-    for (var k in opts) o[k] = opts[k];
-    o.url = bases[i] + path;
-    withTimeout(g, env, o, function (err, res) {
-      if (err && ++i < bases.length) return next();
-      cb(err, res);
-    });
-  }
-  next();
+function isFailoverFailure(err, res) {
+  if (err || !res) return true;
+  return res.status === 502 || res.status === 503 || res.status === 504;
 }
 
-function readJSON(env, key) {
-  var raw = env.read(key);
+// requestWithFallback 支持主备切换与 5 分钟熔断：
+// 主地址网络失败或返回 502/503/504 时切到备用地址并记录熔断截止时间；
+// 熔断窗口内直接请求备用地址，备用地址也失败时清除熔断并回退主地址。
+function requestWithFallback(g, env, args, storeKeys, path, opts, cb) {
+  function send(base, done) {
+    var o = {};
+    for (var k in opts) {
+      if (Object.prototype.hasOwnProperty.call(opts, k)) o[k] = opts[k];
+    }
+    o.url = base + path;
+    withTimeout(g, env, o, done);
+  }
+  if (!args.fallback) return send(args.base, cb);
+  var now = Date.now();
+  var fbUntil = Number(env.read(storeKeys.fbUntil) || 0);
+  if (isFinite(fbUntil) && fbUntil > now) {
+    return send(args.fallback, function (err, res) {
+      if (!isFailoverFailure(err, res)) return cb(err, res);
+      env.write('', storeKeys.fbUntil);
+      send(args.base, cb);
+    });
+  }
+  send(args.base, function (err, res) {
+    if (!isFailoverFailure(err, res)) return cb(err, res);
+    send(args.fallback, function (fbErr, fbRes) {
+      if (!isFailoverFailure(fbErr, fbRes)) {
+        env.write(String(Date.now() + FALLBACK_TTL_MS), storeKeys.fbUntil);
+      } else if (fbUntil) {
+        env.write('', storeKeys.fbUntil);
+      }
+      cb(fbErr, fbRes);
+    });
+  });
+}
+
+function readJSON(env, key, legacyKey) {
+  var raw = legacyKey ? readKey(env, key, legacyKey) : env.read(key);
   if (!raw) return null;
   try {
     return JSON.parse(raw);
@@ -1036,27 +1155,31 @@ function readJSON(env, key) {
 
 // openChannel 按参数和本地记录选通道。本地记过“走过加密”后只走加密，不看参数怎么写，
 // 这样即使订阅文件被改、key 参数被去掉，也不会退回明文。拿不到能用的通道时返回 null，由调用方直接放行。
-function openChannel(g, env, args) {
+function openChannel(g, env, args, storeKeys) {
   // 客户端未替换占位符（{{{key}}}、${args.key}、[{key}]）或仍为默认占位值时，按未填写处理。
   var rawKey = String(args.key || '').trim();
   var key = rawKey === '未填写' || /\{\{|\}\}|\$\{|\{key\}/.test(rawKey) ? '' : rawKey;
-  var sealed = !!key || args.mode === 'sealed' || env.read(SEALED_KEY) === '1';
-  if (!sealed) return args.token ? plainChannel(g, env, args) : null;
-  if (!args.kid) return null;
-  var keys = key ? transportKeys(key) : null;
-  if (!keys) {
-    warnOnce(env, 'nokey', '尚未填写传输密钥', '请在代理客户端的模块参数中填写 Ferry 后台显示的传输密钥，填写前不回传登录态。');
+  var wasSealed = readKey(env, storeKeys.sealed, LEGACY_SEALED_KEY) === '1';
+  var sealed = !!key || args.mode === 'sealed' || wasSealed;
+  if (!sealed) return args.token ? plainChannel(g, env, args, storeKeys) : null;
+  if (!args.kid) {
+    warnOnce(env, storeKeys, 'nokid', '传输加密未配置密钥', '订阅缺少密钥编号，请在管理界面核对订阅设置或重新安装订阅。');
     return null;
   }
-  env.write('1', SEALED_KEY);
-  return sealedChannel(g, env, args, keys, fnv1a(args.kid + ':' + key));
+  var keys = key ? transportKeys(key) : null;
+  if (!keys) {
+    warnOnce(env, storeKeys, 'nokey', '尚未填写传输密钥', '请在代理客户端的模块参数中填写 Ferry 后台显示的传输密钥，填写前不回传登录态。');
+    return null;
+  }
+  env.write('1', storeKeys.sealed);
+  return sealedChannel(g, env, args, storeKeys, keys, fnv1a(args.kid + ':' + key));
 }
 
-function plainChannel(g, env, args) {
+function plainChannel(g, env, args, storeKeys) {
   return {
     sealed: false,
     ready: function (cb) {
-      cb();
+      cb(true);
     },
     call: function (op, body, etag, cb) {
       var headers = { 'X-Ferry-Subscription': args.token };
@@ -1069,7 +1192,7 @@ function plainChannel(g, env, args) {
         headers['Content-Type'] = 'application/json';
         opts = { method: 'POST', headers: headers, body: JSON.stringify(body) };
       }
-      requestWithFallback(g, env, args, path, opts, function (err, res) {
+      requestWithFallback(g, env, args, storeKeys, path, opts, function (err, res) {
         if (err) return cb(err);
         var parsed = null;
         if (res.status !== 304) {
@@ -1087,18 +1210,18 @@ function plainChannel(g, env, args) {
 
 // sealedChannel 用传输密钥加密整个请求，发到 /api/v1/sealed；回复要能解开，并且对应的是这条请求。
 // fp 是“编号 + 密钥”的指纹：和上次连通时不同（第一次填、换了密钥）就先发一次 ping，在手机上告诉用户填得对不对。
-function sealedChannel(g, env, args, keys, fp) {
+function sealedChannel(g, env, args, storeKeys, keys, fp) {
   function call(op, body, etag, cb) {
     var req = { v: 1, op: op, ts: Date.now() };
     if (body !== undefined) req.body = body;
     if (etag) req.etag = etag;
-    var nonce = makeNonce(g, env);
+    var nonce = makeNonce(g, env, storeKeys.nonce);
     var msg = sealMessage(keys.up, nonce, padJSON(JSON.stringify(req)));
     var headers = { 'X-Ferry-Kid': args.kid, 'Content-Type': 'text/plain' };
-    requestWithFallback(g, env, args, '/api/v1/sealed', { method: 'POST', headers: headers, body: msg }, function (err, res) {
+    requestWithFallback(g, env, args, storeKeys, '/api/v1/sealed', { method: 'POST', headers: headers, body: msg }, function (err, res) {
       if (err) return cb(err);
       if (res.status === 401) {
-        warnOnce(env, 'badkey', '传输密钥错误', '服务端无法解密请求：密钥填写错误或已在后台更换，请在模块参数中填写后台显示的密钥。');
+        warnOnce(env, storeKeys, 'badkey', '传输密钥错误', '服务端无法解密请求：密钥填写错误或已在后台更换，请在模块参数中填写后台显示的密钥。');
         return cb(null, { status: 401, etag: '', body: { error: '传输密钥错误或已更换' }, warned: true });
       }
       if (res.status !== 200) return cb(null, { status: res.status, etag: '', body: null });
@@ -1113,12 +1236,14 @@ function sealedChannel(g, env, args, keys, fp) {
       var out = { status: rep.status, etag: rep.etag || '', body: rep.body === undefined ? null : rep.body };
       if (rep.status === 409 && rep.time) {
         out.warned = true;
-        warnOnce(env, 'clock', '设备时间不准确', '设备时间与服务端时间相差超过 5 分钟，请开启自动设置时间。');
+        warnOnce(env, storeKeys, 'clock', '设备时间不准确', '设备时间与服务端时间相差超过 5 分钟，请开启自动设置时间。');
       } else if (rep.status === 410) {
         out.warned = true;
-        env.write('', SEALED_KEY);
-        env.write('', KEY_FP_KEY);
-        warnOnce(env, 'gone', '订阅已切换为明文传输', '请在代理客户端中重新安装 Ferry 订阅。');
+        env.write('', storeKeys.sealed);
+        env.write('', storeKeys.keyfp);
+        if (env.read(LEGACY_SEALED_KEY) === '1') env.write('', LEGACY_SEALED_KEY);
+        if (env.read(LEGACY_KEY_FP_KEY)) env.write('', LEGACY_KEY_FP_KEY);
+        warnOnce(env, storeKeys, 'gone', '订阅已切换为明文传输', '请在代理客户端中重新安装 Ferry 订阅。');
       }
       cb(null, out);
     });
@@ -1126,15 +1251,24 @@ function sealedChannel(g, env, args, keys, fp) {
   return {
     sealed: true,
     ready: function (cb) {
-      if (env.read(KEY_FP_KEY) === fp) return cb();
+      var savedFp = readKey(env, storeKeys.keyfp, LEGACY_KEY_FP_KEY);
+      if (savedFp === fp) {
+        if (env.read(storeKeys.keyfp) !== fp) env.write(fp, storeKeys.keyfp);
+        return cb(true);
+      }
       call('ping', undefined, '', function (err, res) {
-        if (!err && res.status === 200) {
-          env.write(fp, KEY_FP_KEY);
+        if (!err && res && res.status === 200) {
+          env.write(fp, storeKeys.keyfp);
           env.notify('Ferry', '传输已加密', '已使用模块参数中的密钥连接服务端，后续回传均加密传输。');
-        } else if (err) {
-          env.notify('Ferry', '加密连接失败', err.message);
+          return cb(true);
         }
-        cb();
+        if (err) {
+          warnOnce(env, storeKeys, 'pingerr', '加密连接失败', err.message);
+        } else if (res && !res.warned) {
+          var reason = (res.body && res.body.error) || 'HTTP ' + res.status;
+          warnOnce(env, storeKeys, 'pingerr', '加密连接失败', reason);
+        }
+        cb(false);
       });
     },
     call: call,
@@ -1142,13 +1276,13 @@ function sealedChannel(g, env, args, keys, fp) {
 }
 
 // warnOnce 同一类提示每小时最多发一次，免得每个请求都弹通知。
-function warnOnce(env, kind, subtitle, body) {
-  var key = WARN_KEY_PREFIX + kind;
+function warnOnce(env, storeKeys, kind, subtitle, body, title) {
+  var key = storeKeys.warnPrefix + kind;
   var now = Date.now();
   var last = Number(env.read(key) || 0);
-  if (now - last < WARN_INTERVAL_MS) return;
+  if (last > 0 && now - last < WARN_INTERVAL_MS) return;
   env.write(String(now), key);
-  env.notify('Ferry', subtitle, body);
+  env.notify(title || 'Ferry', subtitle, body);
 }
 
 // padJSON 在 JSON 后面补空格，让 UTF-8 长度是 256 的整数倍，减少按长度猜内容的余地。
@@ -1159,7 +1293,7 @@ function padJSON(s) {
 
 // makeNonce 生成 24 字节 nonce。有安全随机数时直接用；没有时用“毫秒时间 + 持久化计数器 + Math.random”拼，
 // XSalsa20 只要求同一把密钥下 nonce 不重复，不要求不可预测。
-function makeNonce(g, env) {
+function makeNonce(g, env, counterKey) {
   var n = new Uint8Array(24);
   try {
     if (g.crypto && typeof g.crypto.getRandomValues === 'function') {
@@ -1174,8 +1308,10 @@ function makeNonce(g, env) {
     n[i] = t % 256;
     t = Math.floor(t / 256);
   }
-  var c = (Number(env.read(NONCE_COUNTER_KEY) || 0) + 1) >>> 0;
-  env.write(String(c), NONCE_COUNTER_KEY);
+  var key = counterKey || LEGACY_NONCE_COUNTER_KEY;
+  var raw = key === LEGACY_NONCE_COUNTER_KEY ? env.read(key) : readKey(env, key, LEGACY_NONCE_COUNTER_KEY);
+  var c = (Number(raw || 0) + 1) >>> 0;
+  env.write(String(c), key);
   for (var j = 9; j >= 6; j--) {
     n[j] = c & 255;
     c >>>= 8;
@@ -1184,29 +1320,29 @@ function makeNonce(g, env) {
   return n;
 }
 
-function loadRules(env, channel, cb) {
-  var cache = readJSON(env, RULES_KEY);
+function loadRules(env, channel, storeKeys, cb) {
+  var cache = readJSON(env, storeKeys.rules);
   var now = Date.now();
   if (cache && cache.rules && now - cache.fetchedAt < RULES_TTL_MS) return cb(cache.rules);
   channel.call('rules', undefined, cache && cache.etag, function (err, res) {
     if (!err && res.status === 304 && cache) {
       cache.fetchedAt = now;
-      env.write(JSON.stringify(cache), RULES_KEY);
+      env.write(JSON.stringify(cache), storeKeys.rules);
       return cb(cache.rules);
     }
     if (!err && res.status === 200 && res.body) {
-      env.write(JSON.stringify({ etag: res.etag, fetchedAt: now, rules: res.body }), RULES_KEY);
+      env.write(JSON.stringify({ etag: res.etag, fetchedAt: now, rules: res.body }), storeKeys.rules);
       return cb(res.body);
     }
     cb(cache ? cache.rules : null);
   });
 }
 
-function sendAll(env, channel, hits, finish) {
+function sendAll(env, channel, storeKeys, hits, finish) {
   var pending = hits.length;
   if (pending === 0) return finish();
   hits.forEach(function (hit) {
-    sendOne(env, channel, hit, function () {
+    sendOne(env, channel, storeKeys, hit, function () {
       if (--pending === 0) finish();
     });
   });
@@ -1229,10 +1365,11 @@ function readLastFields(last) {
   return out;
 }
 
-function sendOne(env, channel, hit, cb) {
+function sendOne(env, channel, storeKeys, hit, cb) {
   var src = hit.source;
-  var lastKey = LAST_KEY_PREFIX + src.key;
-  var last = readJSON(env, lastKey);
+  var lastKey = storeKeys.lastPrefix + src.key;
+  var legacyLastKey = LEGACY_LAST_KEY_PREFIX + src.key;
+  var last = readJSON(env, lastKey, legacyLastKey);
   var prevFields = readLastFields(last);
   var fieldKeys = Object.keys(hit.fields);
   var hashes = Object.create(null);
@@ -1255,11 +1392,12 @@ function sendOne(env, channel, hit, cb) {
   var body = { source: src.key, matcher: hit.matcher, fields: hit.fields, seen_at: Math.floor(now / 1000) };
   var title = 'Ferry · ' + (src.name || src.key);
   var keys = fieldKeys.join('、');
+  var failWarnKey = storeKeys.warnPrefix + 'syncfail.' + src.key;
   channel.call('sync', body, '', function (err, res) {
     var result = null;
     if (!err && res.status >= 200 && res.status < 300) {
       result = res.body || { result: 'accepted' };
-      var saved = readLastFields(readJSON(env, lastKey));
+      var saved = readLastFields(readJSON(env, lastKey, legacyLastKey));
       for (var j = 0; j < fieldKeys.length; j++) {
         var fk = fieldKeys[j];
         if (!Object.prototype.hasOwnProperty.call(saved, fk) || saved[fk].hash !== hashes[fk]) {
@@ -1267,12 +1405,15 @@ function sendOne(env, channel, hit, cb) {
         }
       }
       env.write(JSON.stringify({ fields: saved }), lastKey);
+      if (env.read(failWarnKey)) env.write('', failWarnKey);
     }
     var mode = src.notify || 'always';
-    // 通知只写字段名，不写值。通道已经单独提示过的错误（密钥不对、时间不准等）不再重复通知。
+    // 通知只写字段名，不写值。所有通知模式下回传失败均限频弹出可见通知；通道已单独提示过的错误不再重复通知。
     if (!result) {
-      var reason = err ? err.message : (res.body && res.body.error) || 'HTTP ' + res.status;
-      if (mode === 'always' && !(res && res.warned)) env.notify(title, '回传失败', reason + '；字段：' + keys);
+      var reason = err ? err.message : res ? (res.body && res.body.error) || 'HTTP ' + res.status : '请求失败';
+      if (!(res && res.warned)) {
+        warnOnce(env, storeKeys, 'syncfail.' + src.key, '回传失败', reason + '；字段：' + keys, title);
+      }
     } else if (mode === 'always' || (mode === 'first' && !last) || (mode === 'changed' && result.result === 'accepted')) {
       env.notify(title, result.message || '已回传', '字段：' + keys);
     }
@@ -1315,6 +1456,9 @@ if (typeof __FERRY_TEST__ !== 'undefined') {
     openMessage: openMessage,
     b64urlEncode: b64urlEncode,
     makeNonce: makeNonce,
+    storageScope: storageScope,
+    scanJSON: scanJSON,
+    fnv1a: fnv1a,
   };
 } else {
   run(globals());

@@ -138,8 +138,14 @@ func Send(ctx context.Context, client *http.Client, kind string, c Config, m Mes
 				Code    int    `json:"code"`
 				Message string `json:"message"`
 			}
-			if json.Unmarshal(raw, &r) == nil && r.Code != 0 && r.Code != 200 {
-				return fmt.Errorf("Bark 返回错误 %d：%s", r.Code, r.Message)
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return errors.New("Bark 返回了非 JSON 响应，请检查服务器地址或反代配置")
+			}
+			if r.Code != 200 {
+				if r.Message != "" {
+					return fmt.Errorf("Bark 返回错误 %d：%s", r.Code, r.Message)
+				}
+				return fmt.Errorf("Bark 返回错误 %d", r.Code)
 			}
 			return nil
 		})
@@ -158,8 +164,14 @@ func Send(ctx context.Context, client *http.Client, kind string, c Config, m Mes
 				OK          bool   `json:"ok"`
 				Description string `json:"description"`
 			}
-			if json.Unmarshal(raw, &r) == nil && !r.OK {
-				return fmt.Errorf("Telegram 返回错误：%s", r.Description)
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return errors.New("Telegram 返回了非 JSON 响应，请检查 API 地址或反代配置")
+			}
+			if !r.OK {
+				if r.Description != "" {
+					return fmt.Errorf("Telegram 返回错误：%s", r.Description)
+				}
+				return errors.New("Telegram 返回失败状态")
 			}
 			return nil
 		})
@@ -208,13 +220,18 @@ func post(ctx context.Context, client *http.Client, u string, raw []byte, header
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if check != nil && json.Valid(data) {
+			if err := check(data); err != nil {
+				return err
+			}
+		}
+		return fmt.Errorf("通知服务返回 HTTP %d", resp.StatusCode)
+	}
 	if check != nil {
 		if err := check(data); err != nil {
 			return err
 		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("通知服务返回 HTTP %d", resp.StatusCode)
 	}
 	return nil
 }

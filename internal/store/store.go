@@ -4,6 +4,7 @@ package store
 import (
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -81,12 +82,61 @@ func Open(db config.Database) (*Store, error) {
 	return &Store{DB: g}, nil
 }
 
-// sqliteDSN 给文件路径补上外键约束、WAL 和忙等待；已经带参数的 DSN 原样使用。
+// defaultSQLitePragmas 是 SQLite 连接默认启用的 pragma：开启外键、WAL 模式和忙等待。
+var defaultSQLitePragmas = []struct {
+	name  string
+	param string
+}{
+	{"foreign_keys", "_pragma=foreign_keys(1)"},
+	{"journal_mode", "_pragma=journal_mode(WAL)"},
+	{"busy_timeout", "_pragma=busy_timeout(5000)"},
+}
+
+// sqliteDSN 给文件路径补上外键约束、WAL 和忙等待；已经带参数的 DSN 仅补齐缺失的默认 pragma，不覆盖已有设置。
 func sqliteDSN(path string) string {
-	if strings.Contains(path, "?") {
+	base, rawQuery, hasQuery := strings.Cut(path, "?")
+	if !hasQuery {
+		return path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	}
+	present := map[string]bool{}
+	if q, err := url.ParseQuery(rawQuery); err == nil {
+		for k, vals := range q {
+			if !strings.EqualFold(k, "_pragma") {
+				continue
+			}
+			for _, v := range vals {
+				name := pragmaName(v)
+				if name != "" {
+					present[name] = true
+				}
+			}
+		}
+	}
+	var missing []string
+	for _, p := range defaultSQLitePragmas {
+		if !present[p.name] {
+			missing = append(missing, p.param)
+		}
+	}
+	if len(missing) == 0 {
 		return path
 	}
-	return path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	suffix := strings.Join(missing, "&")
+	if rawQuery == "" {
+		return base + "?" + suffix
+	}
+	if strings.HasSuffix(rawQuery, "&") {
+		return path + suffix
+	}
+	return path + "&" + suffix
+}
+
+func pragmaName(expr string) string {
+	expr = strings.TrimSpace(expr)
+	if idx := strings.IndexAny(expr, "(="); idx >= 0 {
+		expr = expr[:idx]
+	}
+	return strings.ToLower(strings.TrimSpace(expr))
 }
 
 // Ping 检查连接是否可用，初始化向导测连通时用。

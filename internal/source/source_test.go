@@ -545,3 +545,117 @@ func TestIconPersists(t *testing.T) {
 		t.Errorf("清除后图标 = %q，期望为空", got)
 	}
 }
+
+func TestValidateColumnWidthsAndProbeInterval(t *testing.T) {
+	d := ninebot(t)
+	d.ProbeIntervalHours = -1
+	d.Matchers[0].Host = strings.Repeat("a", 252) + ".com"
+	d.Matchers[0].Path = strings.Repeat("x", 513)
+	d.Fields[0].Name = strings.Repeat("n", 129)
+	d.Fields[0].Path = strings.Repeat("p", 513)
+	d.Fields[0].Pattern = strings.Repeat("q", 513)
+	d.Normalize()
+	err := d.Validate()
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("超宽字段应返回 ValidationError，得到 %v", err)
+	}
+	paths := make([]string, 0, len(ve.Problems))
+	for _, p := range ve.Problems {
+		paths = append(paths, p.Path)
+	}
+	for _, want := range []string{"probe_interval_hours", "matchers[0].host", "matchers[0].path", "fields[0].name", "fields[0].path", "fields[0].pattern"} {
+		if !slices.Contains(paths, want) {
+			t.Errorf("缺少列宽/检测间隔校验问题 %s，实际 %v", want, paths)
+		}
+	}
+}
+
+func TestDeleteRemovesSourceKeyFromSubscriptionsAndUpdatePrunesBindingRename(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t).DB
+
+	d := ninebot(t)
+	d.Debug = true
+	d.ProbeIntervalHours = 6
+	src, err := Create(ctx, db, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Debug 不再持久化，ProbeIntervalHours 正常持久化，LoadByKey 可正常读取。
+	loaded, err := LoadByKey(ctx, db, src.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ProbeIntervalHours != 6 || FromModel(loaded).Debug || FromModel(loaded).ProbeIntervalHours != 6 {
+		t.Errorf("ProbeIntervalHours 或 Debug 映射不对：model=%+v doc=%+v", loaded, FromModel(loaded))
+	}
+	if rules, _ := BuildScriptRules([]Doc{d}); len(rules.Sources) != 1 {
+		t.Fatalf("BuildScriptRules = %+v", rules)
+	} else if raw, _ := json.Marshal(rules.Sources[0]); strings.Contains(string(raw), `"debug"`) {
+		t.Errorf("脚本规则不应包含已废弃的 debug 字段：%s", raw)
+	}
+
+	// 验证 Update 删除输出变量时同步清理 Binding.Rename 中残留的旧键。
+	binding := store.Binding{
+		SourceID:      src.ID,
+		DestinationID: 1,
+		Mode:          store.ModePerIdentity,
+		Rename:        `{"NINEBOT_AUTHORIZATION":"CUSTOM_AUTH","NINEBOT_DEVICE_ID":"CUSTOM_DEV"}`,
+		Enabled:       true,
+	}
+	if err := db.Create(&binding).Error; err != nil {
+		t.Fatal(err)
+	}
+	updatedDoc := FromModel(loaded)
+	updatedDoc.Outputs = updatedDoc.Outputs[:1] // 只保留 NINEBOT_AUTHORIZATION，移除 NINEBOT_DEVICE_ID
+	updatedDoc.Normalize()
+	if _, err := Update(ctx, db, src.ID, updatedDoc); err != nil {
+		t.Fatal(err)
+	}
+	var gotBinding store.Binding
+	if err := db.First(&gotBinding, binding.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	var rename map[string]string
+	if err := json.Unmarshal([]byte(gotBinding.Rename), &rename); err != nil {
+		t.Fatal(err)
+	}
+	if len(rename) != 1 || rename["NINEBOT_AUTHORIZATION"] != "CUSTOM_AUTH" {
+		t.Errorf("删除输出变量后未清理 Binding.Rename 残留键：%v", rename)
+	}
+
+	// 验证 Delete 同事务从所有订阅的 SourceKeys 数组中移除被删来源的 key。
+	subWith := store.Subscription{
+		Name: "sub-with", Client: "surge", EndpointID: 1,
+		TokenHash: "h1", TokenPrefix: "fs_", TokenSealed: "s",
+		AllSources: false, SourceKeys: `["ninebot","other"]`,
+	}
+	subOnly := store.Subscription{
+		Name: "sub-only", Client: "loon", EndpointID: 1,
+		TokenHash: "h2", TokenPrefix: "fs_", TokenSealed: "s",
+		AllSources: false, SourceKeys: `["ninebot"]`,
+	}
+	subUnrelated := store.Subscription{
+		Name: "sub-other", Client: "stash", EndpointID: 1,
+		TokenHash: "h3", TokenPrefix: "fs_", TokenSealed: "s",
+		AllSources: false, SourceKeys: `["other"]`,
+	}
+	for _, s := range []*store.Subscription{&subWith, &subOnly, &subUnrelated} {
+		if err := db.Create(s).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := Delete(ctx, db, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	var gotWith, gotOnly, gotUnrelated store.Subscription
+	db.First(&gotWith, subWith.ID)
+	db.First(&gotOnly, subOnly.ID)
+	db.First(&gotUnrelated, subUnrelated.ID)
+	if gotWith.SourceKeys != `["other"]` || gotOnly.SourceKeys != `[]` || gotUnrelated.SourceKeys != `["other"]` {
+		t.Errorf("删除来源后订阅 SourceKeys 未同步清理：with=%s only=%s unrelated=%s",
+			gotWith.SourceKeys, gotOnly.SourceKeys, gotUnrelated.SourceKeys)
+	}
+}

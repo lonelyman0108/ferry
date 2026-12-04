@@ -10,16 +10,42 @@ import (
 	"time"
 
 	"github.com/lonelyman0108/ferry/internal/ingest"
+	"github.com/lonelyman0108/ferry/internal/push"
 	"github.com/lonelyman0108/ferry/internal/store"
 )
 
-// ingest 用当前的数据库和主密钥构造回传处理服务。
+// ingest 返回缓存的回传处理服务，共用即时唤醒通道。
 func (s *Server) ingest() (*ingest.Service, error) {
+	s.mu.RLock()
+	if s.ingestSvc != nil {
+		svc := s.ingestSvc
+		s.mu.RUnlock()
+		return svc, nil
+	}
+	s.mu.RUnlock()
+
 	b, err := s.box()
 	if err != nil {
 		return nil, err
 	}
-	return &ingest.Service{DB: s.store().DB, Box: b, Bus: s.Bus, Now: s.now, HTTP: s.HTTP}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ingestSvc != nil {
+		return s.ingestSvc, nil
+	}
+	if s.st == nil {
+		return nil, errors.New("尚未初始化")
+	}
+	svc := &ingest.Service{
+		DB:   s.st.DB,
+		Box:  b,
+		Bus:  s.Bus,
+		Now:  func() time.Time { return s.now() },
+		HTTP: s.HTTP,
+	}
+	svc.SetWake(s.batchWakeCh)
+	s.ingestSvc = svc
+	return svc, nil
 }
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
@@ -72,55 +98,96 @@ func (s *Server) syncReply(r *http.Request, m store.Subscription, in ingest.Sync
 	return http.StatusOK, res, nil
 }
 
-// RunWorkers 在后台定时处理到期的回传批次，每天按保留策略清理一次旧版本，直到 ctx 结束。未初始化时跳过。
+// RunWorkers 在后台即时响应批次与推送唤醒并定时兜底处理，同时执行定期清理、过期检测、定期有效性检测与仓库更新检查。
 func (s *Server) RunWorkers(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
-	var lastCleanup, lastExpiryCheck, lastNonceCleanup time.Time
-	for {
-		if s.store() != nil && time.Since(lastNonceCleanup) > 10*time.Minute {
+	var lastCleanup, lastHourly, lastNonceCleanup, lastRepoCheck time.Time
+
+	runDueBatches := func() {
+		if s.store() == nil {
+			return
+		}
+		svc, err := s.ingest()
+		if err != nil {
+			return
+		}
+		if _, err := svc.ProcessDue(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("处理回传批次失败", "err", err)
+		}
+	}
+	runDuePushes := func() {
+		if s.store() == nil {
+			return
+		}
+		p, err := s.pusher()
+		if err != nil {
+			return
+		}
+		if _, err := p.ProcessDue(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("执行推送任务失败", "err", err)
+		}
+	}
+	runPeriodic := func() {
+		if s.store() == nil {
+			return
+		}
+		now := s.now()
+		if now.Sub(lastNonceCleanup) >= 10*time.Minute {
 			if _, err := s.cleanupNonces(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				slog.Error("清理过期的 nonce 记录失败", "err", err)
 			}
-			lastNonceCleanup = time.Now()
+			lastNonceCleanup = now
 		}
-		if s.store() != nil && time.Since(lastExpiryCheck) > time.Hour {
+		if now.Sub(lastHourly) >= time.Hour {
+			if _, err := s.cleanupSessions(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("清理过期会话失败", "err", err)
+			}
 			if svc, err := s.ingest(); err == nil {
-				if _, err := svc.CheckExpiring(ctx); err != nil {
+				if _, err := svc.CheckExpiring(ctx); err != nil && !errors.Is(err, context.Canceled) {
 					slog.Error("检查即将过期的值失败", "err", err)
 				}
-				lastExpiryCheck = time.Now()
+				if _, err := svc.CheckPeriodicProbes(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					slog.Error("执行定期有效性检测失败", "err", err)
+				}
+				lastHourly = now
 			}
 		}
-		if s.store() != nil && time.Since(lastCleanup) > 24*time.Hour {
+		if now.Sub(lastCleanup) >= 24*time.Hour {
 			if svc, err := s.ingest(); err == nil {
-				if n, err := svc.Cleanup(ctx); err != nil {
+				if n, err := svc.Cleanup(ctx); err != nil && !errors.Is(err, context.Canceled) {
 					slog.Error("清理旧版本失败", "err", err)
 				} else if n > 0 {
 					slog.Info("按保留策略清理了旧版本", "count", n)
 				}
-				lastCleanup = time.Now()
 			}
+			if p, err := s.pusher(); err == nil {
+				if err := p.Cleanup(ctx, push.DefaultKeepDays, push.DefaultKeepPerBinding); err != nil && !errors.Is(err, context.Canceled) {
+					slog.Error("清理历史推送记录失败", "err", err)
+				}
+			}
+			lastCleanup = now
 		}
+		if now.Sub(lastRepoCheck) >= 24*time.Hour {
+			if err := s.checkRepoUpdates(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("检查来源仓库更新失败", "err", err)
+			}
+			lastRepoCheck = now
+		}
+	}
+
+	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.batchWakeCh:
+			runDueBatches()
+		case <-s.pushWakeCh:
+			runDuePushes()
 		case <-t.C:
-			if s.store() == nil {
-				continue
-			}
-			svc, err := s.ingest()
-			if err != nil {
-				continue
-			}
-			if _, err := svc.ProcessDue(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				slog.Error("处理回传批次失败", "err", err)
-			}
-			if p, err := s.pusher(); err == nil {
-				if _, err := p.ProcessDue(ctx); err != nil && !errors.Is(err, context.Canceled) {
-					slog.Error("执行推送任务失败", "err", err)
-				}
-			}
+			runPeriodic()
+			runDueBatches()
+			runDuePushes()
 		}
 	}
 }
@@ -164,7 +231,7 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 // limitByIP 按来源 IP 限流手机端接口。
 func (s *Server) limitByIP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.phoneLimiter.allow(clientIP(r), s.now()) {
+		if !s.phoneLimiter.allow(s.clientIP(r), s.now()) {
 			writeError(w, http.StatusTooManyRequests, "请求过于频繁")
 			return
 		}

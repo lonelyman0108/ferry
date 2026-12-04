@@ -9,13 +9,19 @@ import (
 
 // 事件类型。
 const (
-	IdentityNew        = "identity.new"
-	ValueUpdated       = "value.updated"
-	ValueRejected      = "value.rejected"
-	ValuePendingReview = "value.pending_review"
-	PushFailed         = "push.failed"
-	ValueExpiring      = "value.expiring"
-	MitmChanged        = "subscription.mitm_changed"
+	IdentityNew         = "identity.new"
+	ValueUpdated        = "value.updated"
+	ValueRejected       = "value.rejected"
+	ValuePendingReview  = "value.pending_review"
+	PushFailed          = "push.failed"
+	ValueExpiring       = "value.expiring"
+	ValueInvalid        = "value.invalid"
+	MitmChanged         = "subscription.mitm_changed"
+	RepoUpdateAvailable = "repo.update_available"
+
+	// EventValueInvalid 与 EventRepoUpdateAvailable 为兼容别名。
+	EventValueInvalid        = ValueInvalid
+	EventRepoUpdateAvailable = RepoUpdateAvailable
 )
 
 // value.updated 的起因，推送任务按它记触发原因。
@@ -25,19 +31,21 @@ const (
 )
 
 // Types 列出全部事件类型，通知规则只能选这些。
-var Types = []string{IdentityNew, ValueUpdated, ValueRejected, ValuePendingReview, PushFailed, ValueExpiring, MitmChanged}
+var Types = []string{IdentityNew, ValueUpdated, ValueRejected, ValuePendingReview, PushFailed, ValueExpiring, ValueInvalid, MitmChanged, RepoUpdateAvailable}
 
 // Event 描述一次变化。只带 ID、key 和字段名，不带任何值。
 type Event struct {
-	Type        string
-	At          time.Time
-	SourceID    uint
-	SourceKey   string
-	SourceName  string
-	IdentityID  uint
-	IdentityKey string
-	Fields      []string
-	VersionIDs  []uint
+	Type           string
+	At             time.Time
+	SourceID       uint
+	SourceKey      string
+	SourceName     string
+	IdentityID     uint
+	IdentityKey    string
+	SubscriptionID uint
+	DestinationID  uint
+	Fields         []string
+	VersionIDs     []uint
 	// Detail 是给人看的补充说明，例如驳回原因。
 	Detail string
 	// Cause 是 value.updated 的起因，取值见 CauseApprove、CauseActivate；为空表示回传处理后生效。

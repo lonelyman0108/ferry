@@ -8,16 +8,19 @@ import (
 	"github.com/lonelyman0108/ferry/internal/store"
 )
 
-// ExpiryWarning 是“即将过期”提醒的提前量。
-const ExpiryWarning = 24 * time.Hour
+// ExpiringHorizon 是“即将过期”提醒与总览预警统一的提前量。
+const ExpiringHorizon = 3 * 24 * time.Hour
 
-// CheckExpiring 给 ExpiryWarning 内过期（或已经过期）的当前值发一次 value.expiring，返回发出的个数。
+// ExpiryWarning 保留为 ExpiringHorizon 的别名，兼容既有引用。
+const ExpiryWarning = ExpiringHorizon
+
+// CheckExpiring 给 ExpiringHorizon 内过期（或已经过期）的当前值发一次 value.expiring，返回发出的个数。
 func (s *Service) CheckExpiring(ctx context.Context) (int, error) {
 	db := s.DB.WithContext(ctx)
 	now := s.Now()
 	var vs []store.Version
 	if err := db.Where("current = ? AND status = ? AND expires_at IS NOT NULL AND expires_at <= ? AND expiry_notified_at IS NULL",
-		true, store.VersionValid, now.Add(ExpiryWarning)).Find(&vs).Error; err != nil {
+		true, store.VersionValid, now.Add(ExpiringHorizon)).Find(&vs).Error; err != nil {
 		return 0, err
 	}
 	n := 0

@@ -211,3 +211,57 @@ func TestExtractReleaseTag(t *testing.T) {
 		}
 	}
 }
+
+func TestTransportReuseAndRefreshOnConfigChange(t *testing.T) {
+	CloseIdle()
+	t.Cleanup(CloseIdle)
+
+	directA, err := NewHTTPClient(Config{Mode: ModeDirect}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directB, err := NewHTTPClient(Config{Mode: ModeDirect, MirrorPrefix: "https://ghfast.top"}, 10*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtA := directA.Transport.(*githubRoundTripper)
+	rtB := directB.Transport.(*githubRoundTripper)
+	if rtA.directRT != rtB.directRT {
+		t.Fatal("相同有效网络配置应复用同一个共享 Transport")
+	}
+
+	proxyFirst, err := NewHTTPClient(Config{Mode: ModeProxy, ProxyURL: "http://127.0.0.1:7890"}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySame, err := NewHTTPClient(Config{Mode: ModeProxy, ProxyURL: "http://127.0.0.1:7890"}, 8*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtProxyFirst := proxyFirst.Transport.(*githubRoundTripper)
+	rtProxySame := proxySame.Transport.(*githubRoundTripper)
+	if rtProxyFirst.directRT == rtA.directRT {
+		t.Error("切换网络模式后应替换共享 Transport")
+	}
+	if rtProxyFirst.directRT != rtProxySame.directRT || rtProxyFirst.proxyRT != rtProxySame.proxyRT {
+		t.Error("相同代理配置应复用共享 direct 与 proxy Transport")
+	}
+
+	proxyChanged, err := NewHTTPClient(Config{Mode: ModeProxy, ProxyURL: "http://127.0.0.1:7891"}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtProxyChanged := proxyChanged.Transport.(*githubRoundTripper)
+	if rtProxyChanged.proxyRT == rtProxyFirst.proxyRT {
+		t.Error("代理地址变更后应重建 proxy Transport")
+	}
+
+	CloseIdle()
+	afterClose, err := NewHTTPClient(Config{Mode: ModeProxy, ProxyURL: "http://127.0.0.1:7891"}, 5*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterClose.Transport.(*githubRoundTripper).proxyRT == rtProxyChanged.proxyRT {
+		t.Error("CloseIdle 之后应重新创建 Transport")
+	}
+}
