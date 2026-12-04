@@ -1,6 +1,7 @@
 import { computed } from 'vue'
 
 import { destMark, deviceMark, type Mark, sourceMark } from '@/lib/icons'
+import { useFlow } from '@/stores/flow'
 import type { Flow, FlowBinding } from '@/types'
 
 import { clientName } from './inbox'
@@ -35,6 +36,11 @@ export interface RailNode {
 }
 
 export function useRelated(flow: () => Flow, kind: () => FocusKind, id: () => number) {
+  const flowStore = useFlow()
+  function hasRepoUpdate(sourceId: number): boolean {
+    return (flow().items ?? []).some((it) => it.kind === 'repo_update' && it.source_id === sourceId)
+  }
+
   function deviceNode(id: number, edge?: EdgeState): RailNode | null {
     const d = flow().devices.find((x) => x.id === id)
     if (!d) return null
@@ -67,7 +73,10 @@ export function useRelated(flow: () => Flow, kind: () => FocusKind, id: () => nu
       title: s.name,
       subtitle: s.key,
       mono: true,
-      badges: sourceBadges(s),
+      badges: sourceBadges(s, {
+        collecting: flowStore.collectingSourceIds.has(s.id),
+        repoUpdate: hasRepoUpdate(s.id),
+      }),
       muted: !s.enabled,
       edge,
     }

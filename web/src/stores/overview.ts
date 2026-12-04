@@ -1,38 +1,44 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
-import { api } from '../api'
-import type { Overview } from '../types'
+import type { Flow, Overview } from '../types'
+import { useFlow } from './flow'
+import { useInbox } from './inbox'
 
-// 总览数据：总览页展示它，侧栏角标也用它。同一时刻只发一个请求，失败时保留上一次的结果。
+// 总览状态：与 /flow 统一快照共用数据，不再重复请求 /overview；并结合收件箱忽略状态计算一致的计数。
 export const useOverview = defineStore('overview', () => {
   const data = ref<Overview | null>(null)
-  let pending: Promise<void> | null = null
+  const inbox = useInbox()
 
-  // quiet 为 false 时把错误交给调用方提示（总览页）；角标的定时刷新失败不打扰。
-  function load(quiet = true): Promise<void> {
-    if (!pending) {
-      pending = api
-        .get<Overview>('/overview')
-        .then((r) => {
-          data.value = r.data
-        })
-        .finally(() => {
-          pending = null
-        })
+  function syncFromFlow(flow: Flow) {
+    data.value = {
+      window_days: flow.window_days,
+      attention: flow.attention,
+      counts: flow.counts,
+      sources: flow.sources,
+      items: flow.items,
     }
-    return quiet ? pending.catch(() => {}) : pending
   }
 
-  // 顶栏状态胶囊的口径：要处理的是得动手的事（待审核、推送失败），其余算提醒。
+  // quiet 为 false 时把错误交给调用方提示；静默刷新失败不打扰。
+  function load(quiet = true): Promise<void> {
+    const p = useFlow().load()
+    return quiet ? p.catch(() => {}) : p
+  }
+
+  const visibleItems = computed(() => (data.value ? inbox.visibleItems(data.value.items) : []))
+
+  // 顶栏状态胶囊与收件箱共用口径：只统计未被忽略的待处理项与提醒项。
   const summary = computed(() => {
-    const a = data.value?.attention
-    if (!a) return null
-    return {
-      action: a.pending_review + a.push_failed,
-      notice: a.expiring + a.expired + a.outdated + a.never_connected + a.push_retrying,
+    if (!data.value) return null
+    let action = 0
+    let notice = 0
+    for (const it of visibleItems.value) {
+      if (it.severity === 'action') action++
+      else notice++
     }
+    return { action, notice }
   })
 
-  return { data, load, summary }
+  return { data, load, syncFromFlow, visibleItems, summary }
 })

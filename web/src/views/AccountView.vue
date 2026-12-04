@@ -54,17 +54,14 @@ const themeOptions = [
   { value: 'dark' as const, label: '深色', icon: MoonIcon },
 ]
 const theme = computed<ThemeMode>({ get: () => themeMode.value, set: (v) => setThemeMode(v) })
-const tab = ref(
-  typeof route.query.tab === 'string' && tabs.includes(route.query.tab)
-    ? route.query.tab
-    : 'password',
-)
+const tab = computed({
+  get: () =>
+    typeof route.query.tab === 'string' && tabs.includes(route.query.tab)
+      ? route.query.tab
+      : 'password',
+  set: (v: string) => void router.replace({ query: { ...route.query, tab: v } }),
+})
 const busy = ref(false)
-
-function pickTab(v: string | number) {
-  tab.value = String(v)
-  void router.replace({ query: { tab: tab.value } })
-}
 
 // ---- 修改密码 ----
 const pw = reactive({ old: '', next: '', confirm: '' })
@@ -144,16 +141,14 @@ onMounted(async () => {
 <template>
   <PageHeader />
 
-  <Tabs :model-value="tab" @update:model-value="pickTab">
+  <Tabs v-model="tab">
     <div class="mb-2 flex flex-wrap items-center gap-2">
       <TabsList class="mr-auto">
         <TabsTrigger value="password"><LockKeyholeIcon /> 修改密码</TabsTrigger>
         <TabsTrigger value="tokens"><KeyRoundIcon /> API 令牌</TabsTrigger>
         <TabsTrigger value="appearance"><PaletteIcon /> 外观</TabsTrigger>
       </TabsList>
-      <Button v-if="tab === 'tokens'" class="max-sm:min-w-11 max-sm:px-0" @click="openToken"
-        ><PlusIcon /><span class="max-sm:sr-only">新建令牌</span></Button
-      >
+      <Button v-if="tab === 'tokens'" @click="openToken"><PlusIcon /> 新建令牌</Button>
     </div>
 
     <TabsContent value="password">

@@ -7,6 +7,7 @@ import {
   ShieldAlertIcon,
 } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { api, errorText } from '@/api'
@@ -35,9 +36,10 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
-  updated: []
+  updated: [payload: { mitmChanged: boolean }]
 }>()
 
+const router = useRouter()
 const acknowledge = ref(false)
 const busy = ref(false)
 
@@ -57,8 +59,28 @@ interface DiffRow {
   after?: string
 }
 
-function stableJSON(v: unknown): string {
-  return JSON.stringify(v ?? null)
+function canonicalize(v: unknown): unknown {
+  if (v === null || v === undefined) return null
+  if (Array.isArray(v)) return v.map(canonicalize)
+  if (typeof v === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+      const val = (v as Record<string, unknown>)[k]
+      if (val !== undefined) out[k] = canonicalize(val)
+    }
+    return out
+  }
+  return v
+}
+
+function canonicalJSON(v: unknown): string {
+  return JSON.stringify(canonicalize(v))
+}
+
+function matcherHosts(matchers?: MatcherDoc[]): string {
+  return [...new Set((matchers ?? []).map((m) => m.host.trim().toLowerCase()).filter(Boolean))]
+    .sort()
+    .join(',')
 }
 
 function fmtMatcher(m: MatcherDoc): string {
@@ -92,7 +114,7 @@ function fmtProbe(p?: ProbeSpec): string {
     `期望：${p.expect}`,
     p.identity ? `身份：${p.identity}` : '',
     p.body ? `正文：${p.body}` : '',
-    p.headers && Object.keys(p.headers).length ? `请求头：${JSON.stringify(p.headers)}` : '',
+    p.headers && Object.keys(p.headers).length ? `请求头：${canonicalJSON(p.headers)}` : '',
     p.timeout ? `超时：${p.timeout}s` : '',
   ].filter(Boolean)
   return parts.join('\n')
@@ -110,7 +132,7 @@ const sections = computed(() => {
     const om = oldM.get(name)
     if (!om) {
       matcherDiffs.push({ kind: 'added', title: name, after: fmtMatcher(nm) })
-    } else if (stableJSON(om) !== stableJSON(nm)) {
+    } else if (canonicalJSON(om) !== canonicalJSON(nm)) {
       matcherDiffs.push({
         kind: 'changed',
         title: name,
@@ -136,7 +158,7 @@ const sections = computed(() => {
         title: nf.name ? `${nf.name} (${key})` : key,
         after: fmtField(nf),
       })
-    } else if (stableJSON(of) !== stableJSON(nf)) {
+    } else if (canonicalJSON(of) !== canonicalJSON(nf)) {
       fieldDiffs.push({
         kind: 'changed',
         title: nf.name ? `${nf.name} (${key})` : key,
@@ -162,7 +184,7 @@ const sections = computed(() => {
     const oo = oldO.get(name)
     if (!oo) {
       outputDiffs.push({ kind: 'added', title: name, after: fmtOutput(no) })
-    } else if (stableJSON(oo) !== stableJSON(no)) {
+    } else if (canonicalJSON(oo) !== canonicalJSON(no)) {
       outputDiffs.push({
         kind: 'changed',
         title: name,
@@ -178,15 +200,15 @@ const sections = computed(() => {
   }
 
   const probeDiffs: DiffRow[] = []
-  if (stableJSON(local.probe) !== stableJSON(remote.probe)) {
+  if (canonicalJSON(local.probe) !== canonicalJSON(remote.probe)) {
     if (!local.probe && remote.probe) {
-      probeDiffs.push({ kind: 'added', title: '主动探测', after: fmtProbe(remote.probe) })
+      probeDiffs.push({ kind: 'added', title: '有效性检测', after: fmtProbe(remote.probe) })
     } else if (local.probe && !remote.probe) {
-      probeDiffs.push({ kind: 'removed', title: '主动探测', before: fmtProbe(local.probe) })
+      probeDiffs.push({ kind: 'removed', title: '有效性检测', before: fmtProbe(local.probe) })
     } else {
       probeDiffs.push({
         kind: 'changed',
-        title: '主动探测',
+        title: '有效性检测',
         before: fmtProbe(local.probe),
         after: fmtProbe(remote.probe),
       })
@@ -205,10 +227,50 @@ const sections = computed(() => {
       after: remote.description || '—',
     })
   }
+  if ((local.icon ?? '') !== (remote.icon ?? '')) {
+    basicDiffs.push({
+      kind: !local.icon ? 'added' : !remote.icon ? 'removed' : 'changed',
+      title: '图标',
+      ...(local.icon && !remote.icon ? { before: '自定义图标' } : {}),
+      after: remote.icon ? '图标已变更' : '默认首字图标',
+    })
+  }
+  if ((local.identity_field ?? '') !== (remote.identity_field ?? '')) {
+    basicDiffs.push({
+      kind: 'changed',
+      title: '身份字段',
+      before: local.identity_field || '无（单一身份）',
+      after: remote.identity_field || '无（单一身份）',
+    })
+  }
+  if ((local.merge_window ?? 0) !== (remote.merge_window ?? 0)) {
+    basicDiffs.push({
+      kind: 'changed',
+      title: '合并窗口',
+      before: local.merge_window ? `${local.merge_window} 秒` : '默认',
+      after: remote.merge_window ? `${remote.merge_window} 秒` : '默认',
+    })
+  }
+  if ((local.min_interval ?? 0) !== (remote.min_interval ?? 0)) {
+    basicDiffs.push({
+      kind: 'changed',
+      title: '最短回传间隔',
+      before: local.min_interval ? `${local.min_interval} 秒` : '默认',
+      after: remote.min_interval ? `${remote.min_interval} 秒` : '默认',
+    })
+  }
+  if ((local.probe_interval_hours ?? 0) !== (remote.probe_interval_hours ?? 0)) {
+    basicDiffs.push({
+      kind: 'changed',
+      title: '定时检测间隔',
+      before: local.probe_interval_hours ? `${local.probe_interval_hours} 小时` : '关闭',
+      after: remote.probe_interval_hours ? `${remote.probe_interval_hours} 小时` : '关闭',
+    })
+  }
   if ((local.notify ?? 'always') !== (remote.notify ?? 'always')) {
     basicDiffs.push({
       kind: 'changed',
-      title: '通知时机',
+      title: '设备通知',
       before: local.notify || 'always',
       after: remote.notify || 'always',
     })
@@ -216,7 +278,7 @@ const sections = computed(() => {
   if ((local.review ?? 'auto') !== (remote.review ?? 'auto')) {
     basicDiffs.push({
       kind: 'changed',
-      title: '审核方式',
+      title: '生效方式',
       before: local.review || 'auto',
       after: remote.review || 'auto',
     })
@@ -234,7 +296,7 @@ const sections = computed(() => {
     { title: '匹配规则', rows: matcherDiffs },
     { title: '读取字段', rows: fieldDiffs },
     { title: '输出变量', rows: outputDiffs },
-    { title: '有效性探测', rows: probeDiffs },
+    { title: '有效性检测', rows: probeDiffs },
     ...(basicDiffs.length ? [{ title: '基础配置', rows: basicDiffs }] : []),
   ]
 })
@@ -274,8 +336,21 @@ async function applyUpdate() {
       ],
     })
     if (data.succeeded === 1) {
-      toast.success(`已更新「${props.item.name}」至 v${props.item.version}`)
-      emit('updated')
+      const mitmChanged =
+        !!props.item.local_source &&
+        matcherHosts(props.item.local_source.matchers) !== matcherHosts(props.item.source.matchers)
+      if (mitmChanged) {
+        toast.warning(`已更新「${props.item.name}」，MITM 域名已变更`, {
+          description: '覆盖该来源的订阅需在客户端中更新',
+          action: {
+            label: '更新订阅',
+            onClick: () => void router.push('/subscriptions'),
+          },
+        })
+      } else {
+        toast.success(`已更新「${props.item.name}」至 v${props.item.version}`)
+      }
+      emit('updated', { mitmChanged })
       emit('close')
     } else {
       const err = data.results[0]?.error || '更新失败'
@@ -293,7 +368,7 @@ async function applyUpdate() {
   <DialogShell
     :open="open"
     title="确认更新来源"
-    description="核对定义变更后应用更新；已采集的身份、历史版本与推送规则将保留"
+    description="核对定义变更后应用更新；已回传的身份、历史版本与推送规则将保留"
     :icon="GitCompareArrowsIcon"
     size="lg"
     @close="emit('close')"
@@ -341,7 +416,7 @@ async function applyUpdate() {
             @update:model-value="(v) => (acknowledge = v === true)"
           />
           <Label for="diff-ack" class="cursor-pointer text-xs font-medium">
-            我已了解风险并确认更新
+            已知晓上述风险并继续更新
           </Label>
         </div>
       </div>

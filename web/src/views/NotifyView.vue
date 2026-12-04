@@ -1,6 +1,13 @@
 <script setup lang="ts">
-import { ArrowRightIcon, PlusIcon, SendHorizontalIcon } from '@lucide/vue'
-import { computed, onMounted, reactive, ref } from 'vue'
+import {
+  AlertTriangleIcon,
+  ArrowRightIcon,
+  CheckCircle2Icon,
+  LoaderCircleIcon,
+  PlusIcon,
+  SendHorizontalIcon,
+} from '@lucide/vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 
@@ -20,10 +27,13 @@ import PageHeader from '@/components/PageHeader.vue'
 import RowActions from '@/components/RowActions.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { urlProblem, useFormCheck } from '@/lib/form'
 import { channelMark, icons } from '@/lib/icons'
+import { cn } from '@/lib/utils'
 import {
   type Channel,
   type ChannelConfig,
@@ -147,8 +157,60 @@ const chCheck = useFormCheck(() => {
   return { name: !chForm.name.trim() && '请填写名称', ...conn }
 })
 
+const defaultAlertEvents = [
+  'push.failed',
+  'value.pending_review',
+  'value.rejected',
+  'value.expiring',
+  'value.invalid',
+  'subscription.mitm_changed',
+]
+
+function truncateUTF8(text: string, maxBytes: number): string {
+  const enc = new TextEncoder()
+  let out = ''
+  let used = 0
+  for (const ch of text) {
+    const n = enc.encode(ch).length
+    if (used + n > maxBytes) break
+    out += ch
+    used += n
+  }
+  return out
+}
+
+const testingDraft = ref(false)
+const draftTestResult = ref<{ ok: boolean; message: string } | null>(null)
+const autoDefaultRule = ref(true)
+
+watch(
+  () => [chForm.kind, chForm.config],
+  () => {
+    draftTestResult.value = null
+  },
+  { deep: true },
+)
+
+function buildChannelConfig(): ChannelConfig {
+  const c = chForm.config
+  const blank = (v?: string) => (v && v.trim() ? v.trim() : undefined)
+  if (chForm.kind === 'bark') {
+    return { url: blank(c.url), server: blank(c.server), device_key: blank(c.device_key) }
+  }
+  if (chForm.kind === 'telegram') {
+    return {
+      bot_token: blank(c.bot_token),
+      chat_id: blank(c.chat_id),
+      api_base: blank(c.api_base),
+    }
+  }
+  return { url: blank(c.url), secret: blank(c.secret) }
+}
+
 function newChannel() {
   chCheck.reset()
+  draftTestResult.value = null
+  autoDefaultRule.value = true
   Object.assign(chForm, {
     open: true,
     id: 0,
@@ -162,6 +224,7 @@ function newChannel() {
 
 function editChannel(c: Channel) {
   chCheck.reset()
+  draftTestResult.value = null
   Object.assign(chForm, {
     open: true,
     id: c.id,
@@ -173,28 +236,67 @@ function editChannel(c: Channel) {
   })
 }
 
+async function testChannelDraft() {
+  testingDraft.value = true
+  draftTestResult.value = null
+  try {
+    const payload = {
+      ...(chForm.id ? { id: chForm.id } : {}),
+      name: chForm.name.trim() || undefined,
+      kind: chForm.kind,
+      config: buildChannelConfig(),
+    }
+    const { data } = await api.post<{ ok: boolean; error?: string }>(
+      '/notify/channels/test',
+      payload,
+    )
+    if (data.ok) {
+      draftTestResult.value = { ok: true, message: '测试通知已发送' }
+    } else {
+      draftTestResult.value = {
+        ok: false,
+        message: `发送失败：${data.error || '请检查地址与密钥'}`,
+      }
+    }
+  } catch (e) {
+    draftTestResult.value = { ok: false, message: errorText(e) }
+  } finally {
+    testingDraft.value = false
+  }
+}
+
 async function saveChannel() {
   if (!chCheck.ok()) return
   busy.value = true
   try {
-    const c = chForm.config
-    const blank = (v?: string) => (v && v.trim() ? v.trim() : undefined)
-    let config: ChannelConfig
-    if (chForm.kind === 'bark') {
-      config = { url: blank(c.url), server: blank(c.server), device_key: blank(c.device_key) }
-    } else if (chForm.kind === 'telegram') {
-      config = {
-        bot_token: blank(c.bot_token),
-        chat_id: blank(c.chat_id),
-        api_base: blank(c.api_base),
-      }
-    } else {
-      config = { url: blank(c.url), secret: blank(c.secret) }
+    const body = {
+      name: chForm.name,
+      kind: chForm.kind,
+      enabled: chForm.enabled,
+      config: buildChannelConfig(),
     }
-    const body = { name: chForm.name, kind: chForm.kind, enabled: chForm.enabled, config }
-    if (chForm.id) await api.put(`/channels/${chForm.id}`, body)
-    else await api.post('/channels', body)
-    toast.success('已保存')
+    if (chForm.id) {
+      await api.put(`/channels/${chForm.id}`, body)
+      toast.success('已保存')
+    } else {
+      const created = (await api.post<Channel>('/channels', body)).data
+      if (autoDefaultRule.value) {
+        try {
+          await api.post('/notify-rules', {
+            name: truncateUTF8(`${created.name} · 默认异常提醒`, 64),
+            events: defaultAlertEvents,
+            source_keys: [],
+            channel_ids: [created.id],
+            enabled: true,
+          })
+          toast.success('已保存，并自动启用默认异常提醒')
+        } catch (ruleErr) {
+          toast.warning(`渠道已保存，默认异常提醒创建失败：${errorText(ruleErr)}`)
+        }
+      } else {
+        toast.success('已保存')
+      }
+    }
     chForm.open = false
     await load()
   } catch (e) {
@@ -580,6 +682,49 @@ function secretHint(key: string, fallback = '') {
         />
       </FormField>
     </FormSection>
+
+    <div v-if="!chForm.id" class="bg-muted/30 grid gap-1 rounded-lg border p-3">
+      <Label for="c-auto-rule" class="cursor-pointer font-medium">
+        <Checkbox
+          id="c-auto-rule"
+          :model-value="autoDefaultRule"
+          @update:model-value="(v) => (autoDefaultRule = v === true)"
+        />
+        自动启用默认异常提醒
+      </Label>
+      <p class="text-muted-foreground pl-6 text-xs">
+        保存后自动创建通知规则，订阅推送失败、新值待审核、新值被驳回、即将过期、已失效与订阅待更新事件。
+      </p>
+    </div>
+
+    <div
+      v-if="draftTestResult"
+      :class="
+        cn(
+          'flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs',
+          draftTestResult.ok
+            ? 'border-success/40 bg-success/5 text-foreground'
+            : 'border-destructive/40 bg-destructive/5 text-destructive',
+        )
+      "
+    >
+      <CheckCircle2Icon v-if="draftTestResult.ok" class="text-success mt-0.5 size-4 shrink-0" />
+      <AlertTriangleIcon v-else class="text-destructive mt-0.5 size-4 shrink-0" />
+      <span class="min-w-0 flex-1 break-words">{{ draftTestResult.message }}</span>
+    </div>
+
+    <template #footer-start>
+      <Button
+        type="button"
+        variant="outline"
+        :disabled="busy || testingDraft"
+        @click="testChannelDraft"
+      >
+        <LoaderCircleIcon v-if="testingDraft" class="animate-spin" />
+        <SendHorizontalIcon v-else />
+        发送测试
+      </Button>
+    </template>
   </FormDialog>
 
   <FormDialog

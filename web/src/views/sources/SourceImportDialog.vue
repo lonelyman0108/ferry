@@ -326,7 +326,7 @@ async function applyImport() {
             label="JSON 内容"
             for="import-json-text"
             :error="mode === 'text' ? inputError : ''"
-            hint="支持单个来源外壳对象或外壳数组"
+            hint="支持单个来源定义 JSON 或来源数组"
           >
             <Textarea
               id="import-json-text"
@@ -483,7 +483,7 @@ async function applyImport() {
               class="text-foreground mt-1 flex cursor-pointer items-center gap-2 font-medium"
             >
               <Checkbox v-model="states[idx].acknowledge" />
-              <span>我已了解风险</span>
+              <span>已知晓上述安全风险</span>
             </Label>
           </div>
 
@@ -561,7 +561,12 @@ async function applyImport() {
     </template>
 
     <template #footer-start>
-      <Button v-if="step === 'preview'" variant="outline" :disabled="busy" @click="step = 'input'">
+      <Button
+        v-if="step === 'preview' && !props.initialBatch?.length"
+        variant="outline"
+        :disabled="busy"
+        @click="step = 'input'"
+      >
         返回修改
       </Button>
     </template>

@@ -50,7 +50,6 @@ import IconTile from '@/components/IconTile.vue'
 import KeyValueEditor from '@/components/KeyValueEditor.vue'
 import SourceAvatar from '@/components/SourceAvatar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
-import SourceSetup from './SourceSetup.vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   AlertDialog,
@@ -79,7 +78,7 @@ import { locate } from './problems'
 
 // 来源编辑器弹窗。左侧分区导航，中间表单，右侧（宽屏）是共用的样例请求：
 // 任何改动都会用当前草稿重新试跑，匹配、取值、输出、检测各处就地显示结果。
-// initialSection 是打开时停在哪个分区，例如新建保存后直接到接入清单。
+// initialSection 是打开时停在哪个分区。
 const props = defineProps<{ id?: string; initialSection?: string }>()
 const emit = defineEmits<{ close: []; saved: [id: number] }>()
 
@@ -88,7 +87,7 @@ const router = useRouter()
 const isNew = computed(() => !props.id)
 const loaded = ref(false)
 const saving = ref(false)
-const sectionOrder = ['basic', 'matchers', 'fields', 'outputs', 'probe', 'setup', 'sample']
+const sectionOrder = ['basic', 'matchers', 'fields', 'outputs', 'probe', 'sample']
 const pickSection = (v: unknown) =>
   typeof v === 'string' && sectionOrder.includes(v) ? v : 'basic'
 const section = ref(pickSection(props.initialSection))
@@ -114,9 +113,8 @@ watch([section, () => loaded.value], async () => {
     ?.scrollIntoView({ inline: 'center', block: 'nearest' })
 })
 // 样例请求面板在宽屏放右栏，窄屏作为一个分区，两处共用同一份模板。
-// 接入清单里的操作即时生效、与样例无关，这个分区不显示右栏。
 const [DefineSample, ReuseSample] = createReusableTemplate()
-const sampleAside = computed(() => wide.value && section.value !== 'setup')
+const sampleAside = computed(() => wide.value)
 
 function blank(): SourceDoc {
   return {
@@ -194,7 +192,6 @@ const sections = computed(() => {
     { value: 'fields', label: '字段', icon: KeyRoundIcon, count: doc.fields.length },
     { value: 'outputs', label: '输出变量', icon: VariableIcon, count: doc.outputs?.length ?? 0 },
     { value: 'probe', label: '有效性检测', icon: RadarIcon, on: probeOn.value },
-    { value: 'setup', label: '接入清单', icon: icons.checklist },
   ]
   if (!wide.value) s.push({ value: 'sample', label: '样例测试', icon: FlaskConicalIcon })
   return s
@@ -507,6 +504,7 @@ async function save() {
   saving.value = true
   try {
     const body = payload()
+    const creating = isNew.value
     // 匹配域名变了，订阅的 MITM 域名也会变，手机上的订阅要更新。
     const hosts = (ms: { host: string }[]) =>
       ms
@@ -514,8 +512,8 @@ async function save() {
         .sort()
         .join(',')
     const hostsChanged =
-      !isNew.value && hosts(JSON.parse(saved.value).matchers) !== hosts(body.matchers)
-    const res = isNew.value
+      !creating && hosts(JSON.parse(saved.value).matchers) !== hosts(body.matchers)
+    const res = creating
       ? await api.post<SourceView>('/sources', body)
       : await api.put<SourceView>(`/sources/${props.id}`, body)
     fill(res.data)
@@ -523,12 +521,20 @@ async function save() {
     if (hostsChanged)
       toast.success('已保存', {
         description: 'MITM 域名已变更，读取该来源的订阅需在客户端中更新',
-        action: { label: '接入清单', onClick: () => (section.value = 'setup') },
+        action: {
+          label: '接入清单',
+          onClick: () =>
+            void router.push({ path: `/sources/${res.data.id}`, query: { setup: '1' } }),
+        },
       })
     else toast.success('已保存')
-    if (isNew.value) storeSample(String(res.data.id))
+    if (creating) storeSample(String(res.data.id))
     void useSourceIcons().load()
     emit('saved', res.data.id)
+    if (creating) {
+      discarded = true
+      await router.replace({ path: `/sources/${res.data.id}`, query: { setup: '1' } })
+    }
   } catch (e) {
     if (e instanceof ApiError && (e.problems.length || e.details.length)) {
       const cur = payload()
@@ -1732,22 +1738,11 @@ const fieldsHit = computed(() =>
           </template>
 
           <!-- 窄屏时样例请求作为一个分区 -->
-          <!-- 接入清单：加入订阅、在客户端里安装、推送到目的地、等第一次回传 -->
-          <template v-else-if="section === 'setup'">
-            <HintText v-if="isNew">保存来源后，可在此处将其加入订阅并配置推送规则。</HintText>
-            <template v-else>
-              <HintText>接入清单中的操作即时生效，与底部的保存无关。</HintText>
-              <SourceSetup
-                :source="{ id: Number(id), key: doc.key, name: doc.name, enabled: !!doc.enabled }"
-              />
-            </template>
-          </template>
-
           <ReuseSample v-else-if="section === 'sample'" />
         </div>
       </div>
 
-      <!-- 样例请求（宽屏常驻；接入清单与样例无关，不显示） -->
+      <!-- 样例请求（宽屏常驻） -->
       <aside v-if="sampleAside" class="min-h-0 overflow-y-auto border-l">
         <div class="p-4"><ReuseSample /></div>
       </aside>

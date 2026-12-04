@@ -1,29 +1,68 @@
 <script setup lang="ts">
-import { ChevronDownIcon, CircleCheckIcon, InboxIcon } from '@lucide/vue'
-import { computed, ref } from 'vue'
+import { ChevronDownIcon, CircleCheckIcon, InboxIcon, RotateCcwIcon } from '@lucide/vue'
+import { useMediaQuery } from '@vueuse/core'
+import { computed, getCurrentInstance, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 
+import StatusBadge from '@/components/StatusBadge.vue'
+import { useInbox } from '@/stores/inbox'
 import type { AttentionItem } from '@/types'
 
-import { itemKey, readDismissed, writeDismissed } from './inbox'
+import { clientName, itemKey, itemLabels } from './inbox'
 import InboxItem from './InboxItem.vue'
 
-// 总览的收件箱：分“要处理”“提醒”两组，每条就地处理。可以折叠成一行。
+// 总览的收件箱：分“待处理”“提醒”两组，每条就地处理。可以折叠成一行。
 // 窄于 1280 时收件箱排在流向图上面，“提醒”组默认收起，免得把图挤出首屏；宽屏上收件箱限高、内部滚动，默认展开。
 const props = defineProps<{ items: AttentionItem[] }>()
-const emit = defineEmits<{ changed: [] }>()
+const emit = defineEmits<{
+  changed: []
+  install: [subscriptionId: number]
+  diff: [sourceId: number, repoId: number, key: string]
+}>()
 const open = defineModel<boolean>('open', { default: true })
-const noticeOpen = ref(window.matchMedia('(min-width: 1280px)').matches)
 
-const dismissed = ref(readDismissed())
-const visible = computed(() => props.items.filter((it) => !dismissed.value.has(itemKey(it))))
+const instance = getCurrentInstance()
+const router = useRouter()
+const inbox = useInbox()
+
+const isWide = useMediaQuery('(min-width: 1280px)')
+const noticeOpen = ref(isWide.value)
+watch(isWide, (wide) => {
+  noticeOpen.value = wide
+})
+
+const showDismissed = ref(false)
+const visible = computed(() => inbox.visibleItems(props.items))
+const dismissedList = computed(() => inbox.dismissedItems(props.items))
 const action = computed(() => visible.value.filter((it) => it.severity === 'action'))
 const notice = computed(() => visible.value.filter((it) => it.severity === 'notice'))
 
-function dismiss(it: AttentionItem) {
-  const next = new Set(dismissed.value)
-  next.add(itemKey(it))
-  dismissed.value = next
-  writeDismissed(next)
+watch(
+  () => dismissedList.value.length,
+  (n) => {
+    if (!n) showDismissed.value = false
+  },
+)
+
+function onInstall(subId: number) {
+  if (instance?.vnode.props?.onInstall) {
+    emit('install', subId)
+  } else {
+    void router.push({ path: '/subscriptions', query: { install: subId } })
+  }
+}
+
+function onDiff(sourceId: number, repoId: number, key: string) {
+  if (instance?.vnode.props?.onDiff) {
+    emit('diff', sourceId, repoId, key)
+  } else {
+    void router.push('/sources/hub')
+  }
+}
+
+function dismissedTitle(it: AttentionItem): string {
+  if (it.subscription_name) return `${it.subscription_name} · ${clientName(it.client)}`
+  return it.source_name || ''
 }
 </script>
 
@@ -94,11 +133,62 @@ function dismiss(it: AttentionItem) {
               :key="itemKey(it)"
               class="border-b px-4 py-3 last:border-b-0"
             >
-              <InboxItem :item="it" @done="emit('changed')" @dismiss="dismiss(it)" />
+              <InboxItem
+                :item="it"
+                @done="emit('changed')"
+                @dismiss="inbox.dismiss(it)"
+                @install="onInstall"
+                @diff="onDiff"
+              />
             </li>
           </TransitionGroup>
         </template>
       </template>
+
+      <div v-if="dismissedList.length" class="border-t">
+        <div class="text-muted-foreground flex items-center justify-between px-4 py-2 text-xs">
+          <button
+            type="button"
+            class="hover:text-foreground inline-flex min-h-8 items-center gap-1.5 transition-colors"
+            :aria-expanded="showDismissed"
+            @click="showDismissed = !showDismissed"
+          >
+            <span>已忽略 {{ dismissedList.length }} 条</span>
+            <ChevronDownIcon
+              class="size-3.5 transition-transform"
+              :class="!showDismissed && '-rotate-90'"
+            />
+          </button>
+          <button
+            type="button"
+            class="text-primary hover:underline inline-flex min-h-8 items-center gap-1 font-medium"
+            @click="inbox.restoreAll()"
+          >
+            <RotateCcwIcon class="size-3" /> 恢复
+          </button>
+        </div>
+        <ul v-if="showDismissed" class="bg-muted/30 divide-y border-t">
+          <li
+            v-for="it in dismissedList"
+            :key="itemKey(it)"
+            class="flex items-center justify-between gap-2 px-4 py-2 text-xs"
+          >
+            <div class="flex min-w-0 items-center gap-2">
+              <StatusBadge :tone="itemLabels[it.kind].tone">{{
+                itemLabels[it.kind].label
+              }}</StatusBadge>
+              <span class="text-muted-foreground truncate">{{ dismissedTitle(it) }}</span>
+            </div>
+            <button
+              type="button"
+              class="text-primary shrink-0 font-medium hover:underline"
+              @click="inbox.restore(it)"
+            >
+              恢复
+            </button>
+          </li>
+        </ul>
+      </div>
     </div>
   </section>
 </template>

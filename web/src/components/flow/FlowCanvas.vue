@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { useResizeObserver } from '@vueuse/core'
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { AlertCircleIcon, RefreshCwIcon, XIcon } from '@lucide/vue'
+import { onClickOutside, onKeyStroke, useResizeObserver } from '@vueuse/core'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { toast } from 'vue-sonner'
 
+import { api, errorText } from '@/api'
+import { Button } from '@/components/ui/button'
 import { destMark, deviceMark, sourceMark } from '@/lib/icons'
-import type { Flow } from '@/types'
+import { useFlow } from '@/stores/flow'
+import type { Flow, PushJob } from '@/types'
 
-import { clientName } from './inbox'
 import FlowNode from './FlowNode.vue'
+import { clientName } from './inbox'
 import {
   bindingState,
   coverState,
@@ -21,16 +26,16 @@ import {
 } from './nodes'
 
 // 三列流向图：设备（订阅）→ 来源 → 目的地。连线画在一层 SVG 上，端点位置按节点卡实际渲染的位置量出来。
-// 线型表示通不通：实线正常，红虚线失败，琥珀虚线等待重试，灰虚线没连通或没推过。
-// 停用的来源不接设备连线。未连通的设备到各来源的灰点线平时不画（设备卡上的徽章已经写明未连通），
-// 悬停或聚焦这台设备、或它覆盖的某个来源时才画出来，免得几台设备的点线在两列之间缠成一团。
-// 图例放在图的右上角，占正常文档流，不压节点；summary 插槽接在图例末尾，放总数之类的补充说明。
-// 按图本身的宽度切换（容器变体 @flow:，即三列的最小宽度，不看视口）：不够宽时不画线、不显示图例，
-// 三列上下排，每张卡用一句话写去向（够宽时这句话留给读屏），summary 单独占图上方一行。
-// 侧栏展开、收件箱占位时图会比视口窄得多，按视口切会把右列挤出去。
-// 键盘聚焦到节点时和鼠标悬停一样高亮相关连线。
-const props = defineProps<{ flow: Flow; selected?: string | null }>()
-const emit = defineEmits<{ select: [kind: 'device' | 'source' | 'destination', id: number] }>()
+// 线型表示连通与推送状态：实线正常，红虚线失败，琥珀虚线等待重试，灰虚线未连通或未推送。
+// 停用的来源不接设备连线。未连通的设备到各来源的灰点线平时不画，悬停或聚焦相关节点时显示。
+// 失败与等待重试的连线支持悬停或点击查看失败原因并直接重试。
+const props = defineProps<{ flow: Flow }>()
+const emit = defineEmits<{
+  select: [kind: 'device' | 'source' | 'destination', id: number]
+  changed: []
+}>()
+
+const flowStore = useFlow()
 
 interface Edge {
   id: string
@@ -38,6 +43,9 @@ interface Edge {
   to: string
   state: EdgeState
   label?: string
+  pushId?: number
+  lastError?: string
+  destinationName?: string
   // 只在悬停或聚焦到两端之一时才画
   lazy?: boolean
 }
@@ -51,8 +59,17 @@ const dests = computed(() =>
 )
 const sourceOn = computed(() => new Map(props.flow.sources.map((s) => [s.id, s.enabled])))
 
+const repoUpdateSourceIds = computed(() => {
+  const ids = new Set<number>()
+  for (const it of props.flow.items ?? []) {
+    if (it.kind === 'repo_update' && it.source_id) ids.add(it.source_id)
+  }
+  return ids
+})
+
 const edges = computed<Edge[]>(() => {
   const out: Edge[] = []
+  const destName = new Map(props.flow.destinations.map((d) => [d.id, d.name]))
   for (const d of devices.value)
     for (const sid of d.source_ids) {
       if (!sourceOn.value.get(sid)) continue
@@ -73,6 +90,9 @@ const edges = computed<Edge[]>(() => {
       to: `dst-${b.destination_id}`,
       state,
       label: state === 'fail' ? '推送失败' : state === 'warn' ? '等待重试' : undefined,
+      pushId: b.push_id,
+      lastError: b.last_error,
+      destinationName: destName.get(b.destination_id),
     })
   }
   return out
@@ -122,9 +142,7 @@ const focused = ref<string | null>(null)
 const byFocus = ref(false)
 const focus = computed(
   () =>
-    (byFocus.value ? (focused.value ?? hovered.value) : (hovered.value ?? focused.value)) ??
-    props.selected ??
-    null,
+    (byFocus.value ? (focused.value ?? hovered.value) : (hovered.value ?? focused.value)) ?? null,
 )
 function hoverOn(node: string) {
   hovered.value = node
@@ -150,13 +168,94 @@ const paths = computed(() =>
         ...e,
         d: `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`,
         mid: [(x1 + x2) / 2, (y1 + y2) / 2] as [number, number],
-        // 两列靠得太近时不放线上的字，红虚线和目的地上的徽章已经说明了
-        label: x2 - x1 >= 96 ? e.label : undefined,
+        compactPill: x2 - x1 < 96,
+        interactive: e.state === 'fail' || e.state === 'warn',
         hl,
       },
     ]
   }),
 )
+
+// ---- 异常连线浮层（悬停预览，点击固定，支持就地重试） ----
+const activeEdgeId = ref<string | null>(null)
+const pinnedEdgeId = ref<string | null>(null)
+const retryingEdgeId = ref<string | null>(null)
+const popoverEl = ref<HTMLElement | null>(null)
+let hideTimer: ReturnType<typeof setTimeout> | undefined
+
+const openEdgeId = computed(() => pinnedEdgeId.value ?? activeEdgeId.value)
+const openEdge = computed(() =>
+  openEdgeId.value
+    ? (paths.value.find((p) => p.id === openEdgeId.value && p.interactive) ?? null)
+    : null,
+)
+
+function cancelHide() {
+  clearTimeout(hideTimer)
+  hideTimer = undefined
+}
+function enterEdge(id: string) {
+  cancelHide()
+  activeEdgeId.value = id
+}
+function leaveEdge() {
+  cancelHide()
+  hideTimer = setTimeout(() => {
+    activeEdgeId.value = null
+  }, 180)
+}
+function togglePinEdge(id: string) {
+  cancelHide()
+  pinnedEdgeId.value = pinnedEdgeId.value === id ? null : id
+  activeEdgeId.value = pinnedEdgeId.value
+}
+function closePopover() {
+  cancelHide()
+  pinnedEdgeId.value = null
+  activeEdgeId.value = null
+}
+
+onClickOutside(popoverEl, () => {
+  if (pinnedEdgeId.value) closePopover()
+})
+onKeyStroke('Escape', () => {
+  if (openEdgeId.value) closePopover()
+})
+onUnmounted(() => cancelHide())
+
+const popoverStyle = computed(() => {
+  const edge = openEdge.value
+  if (!edge) return {}
+  const halfWidth = 140
+  const maxX = Math.max(halfWidth, size.value.w - halfWidth)
+  const left = Math.min(Math.max(edge.mid[0], halfWidth), maxX)
+  const placeBelow = edge.mid[1] < 140
+  return {
+    left: `${left}px`,
+    top: `${edge.mid[1]}px`,
+    transform: placeBelow ? 'translate(-50%, 18px)' : 'translate(-50%, calc(-100% - 18px))',
+  }
+})
+
+async function retryEdge(edge: { id: string; pushId?: number; destinationName?: string }) {
+  if (!edge.pushId || retryingEdgeId.value) return
+  retryingEdgeId.value = edge.id
+  try {
+    const { data } = await api.post<PushJob>(`/pushes/${edge.pushId}/retry`, {})
+    if (data.status === 'success') {
+      toast.success(`已推送至 ${edge.destinationName || '目的地'}`)
+    } else {
+      toast.error(`推送失败：${data.last_error || '等待自动重试'}`)
+    }
+    closePopover()
+    emit('changed')
+    void flowStore.load().catch(() => {})
+  } catch (e) {
+    toast.error(errorText(e))
+  } finally {
+    retryingEdgeId.value = null
+  }
+}
 </script>
 
 <template>
@@ -174,22 +273,87 @@ const paths = computed(() =>
         fill="none"
         class="transition-[stroke] duration-200"
         :class="[edgeClass[p.state], p.hl && p.state === 'ok' && 'stroke-(--edge-active)']"
-        :stroke-width="p.hl ? 2 : 1.5"
+        :stroke-width="p.hl || openEdgeId === p.id ? 2 : 1.5"
+      />
+      <path
+        v-for="p in paths.filter((x) => x.interactive)"
+        :key="`hit-${p.id}`"
+        :d="p.d"
+        fill="none"
+        stroke="transparent"
+        stroke-width="14"
+        class="pointer-events-auto cursor-pointer"
+        @mouseenter="enterEdge(p.id)"
+        @mouseleave="leaveEdge"
+        @click.stop="togglePinEdge(p.id)"
       />
     </svg>
-    <div class="pointer-events-none absolute inset-0 hidden @flow:block">
-      <span
-        v-for="p in paths.filter((x) => x.label)"
+
+    <div class="pointer-events-none absolute inset-0 z-10 hidden @flow:block">
+      <button
+        v-for="p in paths.filter((x) => x.interactive)"
         :key="p.id"
-        class="bg-background absolute -translate-x-1/2 -translate-y-1/2 rounded-md border px-2 text-xs leading-5 whitespace-nowrap"
-        :class="
+        type="button"
+        class="bg-background hover:bg-accent focus-visible:ring-ring/50 pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 rounded-md border text-xs leading-5 whitespace-nowrap shadow-xs transition-colors outline-none focus-visible:ring-[3px]"
+        :class="[
           p.state === 'fail'
             ? 'text-destructive border-destructive/40'
-            : 'text-warning border-warning/40'
-        "
+            : 'text-warning border-warning/40',
+          p.compactPill ? 'inline-flex size-6 items-center justify-center p-0' : 'px-2',
+        ]"
         :style="{ left: `${p.mid[0]}px`, top: `${p.mid[1]}px` }"
-        >{{ p.label }}</span
+        :aria-label="`${p.label}：${p.lastError || '点击查看详情并重试'}`"
+        :aria-expanded="openEdgeId === p.id"
+        @mouseenter="enterEdge(p.id)"
+        @mouseleave="leaveEdge"
+        @focus="enterEdge(p.id)"
+        @click.stop="togglePinEdge(p.id)"
       >
+        <AlertCircleIcon v-if="p.compactPill" class="size-3.5" aria-hidden="true" />
+        <span v-else>{{ p.label }}</span>
+      </button>
+
+      <div
+        v-if="openEdge"
+        ref="popoverEl"
+        role="dialog"
+        aria-label="推送异常详情"
+        class="bg-popover text-popover-foreground pointer-events-auto absolute z-20 w-[264px] rounded-lg border p-3 shadow-lg"
+        :style="popoverStyle"
+        @mouseenter="enterEdge(openEdge.id)"
+        @mouseleave="leaveEdge"
+        @click.stop
+      >
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <p
+              class="text-xs font-semibold"
+              :class="openEdge.state === 'fail' ? 'text-destructive' : 'text-warning'"
+            >
+              {{ openEdge.label }}
+            </p>
+            <p v-if="openEdge.destinationName" class="text-muted-foreground truncate text-xs">
+              推送至 {{ openEdge.destinationName }}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="text-muted-foreground hover:text-foreground -mt-0.5 -mr-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md"
+            aria-label="关闭"
+            @click="closePopover"
+          >
+            <XIcon class="size-3.5" />
+          </button>
+        </div>
+        <p class="text-muted-foreground mt-2 text-xs leading-relaxed break-words">
+          {{ openEdge.lastError || '推送失败' }}
+        </p>
+        <div v-if="openEdge.pushId" class="mt-3 flex justify-end">
+          <Button size="xs" :disabled="retryingEdgeId === openEdge.id" @click="retryEdge(openEdge)">
+            <RefreshCwIcon :class="retryingEdgeId === openEdge.id && 'animate-spin'" /> 立即重试
+          </Button>
+        </div>
+      </div>
     </div>
 
     <div class="mb-6 hidden justify-end @flow:flex">
@@ -232,7 +396,6 @@ const paths = computed(() =>
             :line="`覆盖 ${d.source_ids.length} 个来源`"
             :muted="d.status === 'not_installed'"
             :data-node="`dev-${d.id}`"
-            :selected="selected === `dev-${d.id}`"
             port-right
             @select="emit('select', 'device', d.id)"
           />
@@ -256,12 +419,16 @@ const paths = computed(() =>
             :title="s.name"
             :subtitle="s.key"
             mono
-            :badges="sourceBadges(s)"
+            :badges="
+              sourceBadges(s, {
+                collecting: flowStore.collectingSourceIds.has(s.id),
+                repoUpdate: repoUpdateSourceIds.has(s.id),
+              })
+            "
             :meta="sourceMeta(s)"
             :line="s.enabled ? sourceLine(flow, s) : undefined"
             :muted="!s.enabled"
             :data-node="`src-${s.id}`"
-            :selected="selected === `src-${s.id}`"
             port-left
             port-right
             @select="emit('select', 'source', s.id)"
@@ -289,7 +456,6 @@ const paths = computed(() =>
             :line="destLine(d)"
             :muted="!d.enabled"
             :data-node="`dst-${d.id}`"
-            :selected="selected === `dst-${d.id}`"
             port-left
             @select="emit('select', 'destination', d.id)"
           />
